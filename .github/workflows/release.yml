@@ -115,6 +115,8 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" \
              "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/${{ matrix.out_name }}"
           cp README.md "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/README.txt"
+          cp "docs/ChimeraCraft-Manual.pdf" \
+             "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/ChimeraCraft-Manual.pdf"
 
       - name: Pack the macOS/Linux download (tar.gz)
         if: matrix.package == 'tar.gz'

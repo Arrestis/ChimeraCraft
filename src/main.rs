@@ -10,6 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+// Blu-ray authoring engine (typed config, lacing, chapters, PGS,
+// manifest/meta, runtime-loaded codec libraries). Additive to the
+// existing queue/preset workflow.
+mod bd;
+
 // ---------- argument ----------
 #[derive(Parser, Debug)]
 #[command(name = "ChimeraCraft")]
@@ -49,6 +54,10 @@ struct Args {
     /// Open the About window on start (for screenshots/tests).
     #[arg(long, hide = true)]
     test_about: bool,
+
+    /// Open the Blu-ray Authoring window on start (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_bd: bool,
 }
 
 // ---------- colours ----------
@@ -1426,10 +1435,13 @@ struct App {
     sp_mux_split: String, // "none" | "time" | "parts" | "size"
     sp_chapters: String,
     sp_rx: Option<mpsc::Receiver<SplitMsg>>,
+
+    // Blu-ray authoring window (see the bd module)
+    bd: bd::ui::BdDialogState,
 }
 
 impl App {
-    fn new(screenshot_path: Option<PathBuf>, test_browse: bool, test_settings: bool, test_presets: bool, test_atmos: bool, test_disc: bool, test_splitter: bool, test_demux: bool, test_about: bool) -> Self {
+    fn new(screenshot_path: Option<PathBuf>, test_browse: bool, test_settings: bool, test_presets: bool, test_atmos: bool, test_disc: bool, test_splitter: bool, test_demux: bool, test_about: bool, test_bd: bool) -> Self {
         let ffmpeg_path = find_tool("ffmpeg");
         let ffmpeg_available = ffmpeg_path.is_some();
         let ffprobe_path = find_tool("ffprobe");
@@ -1595,6 +1607,7 @@ impl App {
             sp_mux_split: "none".into(),
             sp_chapters: String::new(),
             sp_rx: None,
+            bd: bd::ui::BdDialogState::default(),
         };
         if test_browse {
             app.browse_mode = 0;
@@ -1755,6 +1768,9 @@ impl App {
         }
         if test_about {
             app.about_open = true;
+        }
+        if test_bd {
+            app.bd.open = true;
         }
         app
     }
@@ -6648,7 +6664,7 @@ fn main() -> eframe::Result<()> {
         }));
     }
 
-    let app = App::new(args.screenshot.clone(), args.test_browse, args.test_settings, args.test_presets, args.test_atmos, args.test_disc, args.test_splitter, args.test_demux, args.test_about);
+    let app = App::new(args.screenshot.clone(), args.test_browse, args.test_settings, args.test_presets, args.test_atmos, args.test_disc, args.test_splitter, args.test_demux, args.test_about, args.test_bd);
     eframe::run_native(
         "ChimeraCraft",
         native_options,
@@ -6848,6 +6864,10 @@ impl eframe::App for App {
                             }
                             ui.close_menu();
                         }
+                        if ui.button("Blu-ray Authoring...").clicked() {
+                            self.bd.open = true;
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui.button("Start Queue").clicked() {
                             self.start_queue();
@@ -7040,6 +7060,9 @@ impl eframe::App for App {
                         }
                         if toolbar_button(ui, "Muxer", "Mux tracks tsMuxer-style, split a file into numbered parts, join parts back into one file, or combine a separate video file and sound file — stream copy, nothing is re-encoded", true, &pal).clicked() {
                             self.open_splitter();
+                        }
+                        if toolbar_button(ui, "Blu-ray", "Blu-ray authoring: multi-track audio with languages and sync offsets, TrueHD+AC-3 lacing, chapters on keyframes, PGS subtitles, and a manifest / tsMuxeR meta for disc authoring", true, &pal).clicked() {
+                            self.bd.open = true;
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.queue_filter)
@@ -7778,6 +7801,28 @@ impl eframe::App for App {
         self.show_about_dialog(ctx);
         self.show_browse_dialog(ctx);
         self.show_splitter_dialog(ctx);
+        let legacy = self
+            .selected_job
+            .and_then(|i| self.jobs.get(i))
+            .map(|j| bd::config::LegacyEncodeSettings {
+                format: j.format.clone(),
+                preset: j.preset.clone(),
+                output: j.output.clone(),
+                width: j.width,
+                height: j.height,
+                fps: j.fps.clone(),
+                bitrate_kbps: j.bitrate_kbps,
+                quality: j.quality.clone(),
+                audio_codec: j.audio_codec.clone(),
+                audio_channels: j.audio_channels.clone(),
+                audio_bitrate_kbps: j.audio_bitrate_kbps,
+                audio_sample_rate: j.audio_sample_rate,
+                authoring_export: j.authoring_export.clone(),
+                source: j.source.clone(),
+            });
+        if bd::ui::show(ctx, &mut self.bd, legacy.as_ref()) {
+            ctx.request_repaint();
+        }
 
     }
 }

@@ -12,6 +12,16 @@ preset, set the output, and press start.
 - Splitter/muxer: split by stream copy, join numbered parts, combine
   separate video+sound files, and demux individual tracks
 - Path mapping rules that relink moved source/output folders
+- Blu-ray authoring: multi-track audio with language tags and sync
+  offsets, native TrueHD + AC-3 lacing (`.thd+ac3` or paired streams with
+  a sync map), chapters aligned to IDR/keyframes, SRT/ASS to PGS subtitle
+  conversion, and a serde manifest plus tsMuxeR `.meta` for disc
+  authoring (see `MIGRATION.md`)
+
+The Blu-ray engine loads libx264, libx265 and the FFmpeg libraries at
+runtime when they are installed (nothing is linked at build time); without
+them it writes a full encode plan and still produces the laced audio,
+subtitles, chapters and authoring files.
 
 Built with Rust and egui. Real conversions run through ffmpeg, which the
 app finds automatically when installed (it is not bundled):
@@ -21,6 +31,14 @@ app finds automatically when installed (it is not bundled):
 - Linux: `sudo apt install ffmpeg` (or your distro's ffmpeg package)
 
 Without ffmpeg the app still runs in a clearly labelled preview mode.
+
+## User manual
+
+A full illustrated manual ships with the project as a PDF:
+[`docs/ChimeraCraft-Manual.pdf`](docs/ChimeraCraft-Manual.pdf). It walks
+through the window, the queue, export settings, presets, watch folders, the
+Muxer and Blu-ray authoring. Rebuild it with `python docs/build_manual.py`
+(needs `reportlab`).
 
 ## Downloads
 

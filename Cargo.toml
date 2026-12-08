@@ -1,6 +1,6 @@
 [package]
 name = "chimeracraft"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 description = "ChimeraCraft — a desktop media encoder: queue, presets and watch folders for converting audio and video"
@@ -18,3 +18,10 @@ eframe = "0.27.2"
 egui = "0.27.2"
 clap = { version = "4.0", features = ["derive"] }
 image = "0.24"
+# Blu-ray authoring pipeline: typed configuration + manifest (serde),
+# JSON manifest output, runtime-loaded codec libraries (libx264/FFmpeg),
+# and text rasterising for PGS subtitle bitmaps.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libloading = "0.8"
+ab_glyph = "0.2"
