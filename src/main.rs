@@ -3,7 +3,7 @@ use eframe::egui;
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
 use std::collections::HashSet;
 use std::sync::mpsc;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -464,6 +464,81 @@ struct Job {
     /// video and audio are encoded as separate matching files (plus a
     /// notes/manifest text file) for import into an authoring program.
     authoring_export: String,
+    /// Encode the picture on the graphics card (GPU) when the installed
+    /// ffmpeg offers a hardware encoder for this job's format; the
+    /// regular processor is used automatically when it does not, or if
+    /// the graphics-card encode fails for any reason.
+    use_gpu: bool,
+    /// Which graphics-card family to prefer: "Auto", "NVIDIA (NVENC)",
+    /// "Intel (Quick Sync)", "AMD (AMF)", "Apple (VideoToolbox)" or
+    /// "Linux (VAAPI)" (see GPU_ENGINES).
+    gpu_engine: String,
+}
+
+/// Graphics-card choices offered in Export Settings and applied to new
+/// jobs from the Queue toolbar's "Use GPU" tick-box.
+const GPU_ENGINES: [&str; 6] = [
+    "Auto",
+    "NVIDIA (NVENC)",
+    "Intel (Quick Sync)",
+    "AMD (AMF)",
+    "Apple (VideoToolbox)",
+    "Linux (VAAPI)",
+];
+
+/// Every hardware video encoder name this app knows how to drive.
+/// Detection is by name in `ffmpeg -encoders`, so a build of ffmpeg
+/// without a given accelerator simply never offers it.
+const HW_ENCODER_NAMES: [&str; 17] = [
+    "h264_nvenc",
+    "hevc_nvenc",
+    "av1_nvenc",
+    "h264_qsv",
+    "hevc_qsv",
+    "av1_qsv",
+    "vp9_qsv",
+    "h264_amf",
+    "hevc_amf",
+    "av1_amf",
+    "h264_videotoolbox",
+    "hevc_videotoolbox",
+    "av1_videotoolbox",
+    "prores_videotoolbox",
+    "h264_vaapi",
+    "hevc_vaapi",
+    "av1_vaapi",
+];
+
+/// What the app found on this PC at start-up: hardware encoders the
+/// installed ffmpeg lists, and a friendly name for the graphics card
+/// (best effort; falls back to the encoder family name).
+#[derive(Clone, Debug, Default)]
+struct GpuInfo {
+    name: String,
+    encoders: Vec<String>,
+}
+
+impl GpuInfo {
+    fn has(&self, encoder: &str) -> bool {
+        self.encoders.iter().any(|e| e == encoder)
+    }
+
+    /// Short family label for an encoder name, e.g. "NVIDIA NVENC".
+    fn family_label(encoder: &str) -> &'static str {
+        if encoder.ends_with("_nvenc") {
+            "NVIDIA NVENC"
+        } else if encoder.ends_with("_qsv") {
+            "Intel Quick Sync"
+        } else if encoder.ends_with("_amf") {
+            "AMD AMF"
+        } else if encoder.ends_with("_videotoolbox") {
+            "Apple VideoToolbox"
+        } else if encoder.ends_with("_vaapi") {
+            "Linux VAAPI"
+        } else {
+            "graphics card"
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -566,6 +641,10 @@ fn map_path_with_rules(path: &str, mappings: &[PathMapping], for_output: bool) -
 
 enum EncodeMsg {
     Progress(f32),
+    /// A plain-English note for the Encoding panel (e.g. that the
+    /// graphics card could not be used, so the regular processor is
+    /// finishing this file instead).
+    Note(String),
     Finished(bool),
 }
 
@@ -1497,6 +1576,11 @@ struct App {
     jobs: Vec<Job>,
     selected_job: Option<usize>,
     auto_encode: bool,
+    /// True only between the person pressing Start and the queue
+    /// emptying or being stopped. Encoding (including moving on to
+    /// the next file) may only happen while this is set, so loading
+    /// a file into the queue can never start an encode by itself.
+    queue_running: bool,
 
     // encoding state
     current: Option<usize>,
@@ -1512,6 +1596,13 @@ struct App {
     /// example a WinGet install in the user's local Packages folder).
     ffmpeg_path: Option<String>,
     ffprobe_path: Option<String>,
+    /// Graphics-card encoding: the Queue toolbar's master switch and
+    /// preferred family, what start-up detection found on this PC, and
+    /// the note shown in the Encoding panel for the running job.
+    gpu_enabled: bool,
+    gpu_engine: String,
+    gpu_info: GpuInfo,
+    encode_note: String,
 
     preset_rows: Vec<PresetRow>,
     selected_preset: Option<usize>,
@@ -1572,6 +1663,8 @@ struct App {
     set_split_disc: String,
     set_split_parts: u32,
     set_authoring: String,
+    set_use_gpu: bool,
+    set_gpu_engine: String,
 
     add_folder_open: bool,
     wf_path: String,
@@ -1664,6 +1757,12 @@ impl App {
         let ffmpeg_path = find_tool("ffmpeg");
         let ffmpeg_available = ffmpeg_path.is_some();
         let ffprobe_path = find_tool("ffprobe");
+        // What graphics-card encoders does the installed ffmpeg offer
+        // on this PC? (One quick `-encoders` listing at start-up.)
+        let gpu_info = match &ffmpeg_path {
+            Some(exe) => detect_gpu(exe),
+            None => GpuInfo::default(),
+        };
 
         // The splash is a treat for the person opening the program; the
         // automatic picture check wants the main window, so it is skipped
@@ -1696,6 +1795,8 @@ impl App {
             split_parts: 2,
             split_seconds: 0.0,
             authoring_export: "None".into(),
+            use_gpu: true,
+            gpu_engine: "Auto".into(),
         };
         let mut app = Self {
             frame_count: 0,
@@ -1705,9 +1806,17 @@ impl App {
             splash_done,
             logo_texture: None,
             splash_texture: None,
-            jobs: vec![job],
+            // The queue starts empty: no file is loaded until the
+            // person adds one. A sample job is only seeded for the
+            // screenshot/test modes that open its settings on launch.
+            jobs: if test_settings || test_atmos || test_disc {
+                vec![job]
+            } else {
+                Vec::new()
+            },
             selected_job: None,
             auto_encode: true,
+            queue_running: false,
             current: None,
             progress: 0.0,
             elapsed: 0.0,
@@ -1718,6 +1827,10 @@ impl App {
             ffmpeg_available,
             ffmpeg_path,
             ffprobe_path,
+            gpu_enabled: true,
+            gpu_engine: "Auto".into(),
+            gpu_info,
+            encode_note: String::new(),
             preset_rows: default_preset_rows(),
             selected_preset: None,
             preset_search: String::new(),
@@ -1770,6 +1883,8 @@ impl App {
             set_split_disc: "DVD-9 (8.5 GB)".into(),
             set_split_parts: 2,
             set_authoring: "None".into(),
+            set_use_gpu: true,
+            set_gpu_engine: "Auto".into(),
             add_folder_open: false,
             wf_path: String::new(),
             wf_format: "H.264 (Legacy)".into(),
@@ -2072,6 +2187,8 @@ impl App {
             split_parts: 2,
             split_seconds: 0.0,
             authoring_export: "None".into(),
+            use_gpu: self.gpu_enabled,
+            gpu_engine: self.gpu_engine.clone(),
         });
         self.selected_job = Some(self.jobs.len() - 1);
     }
@@ -2150,18 +2267,27 @@ impl App {
     }
 
     fn start_queue(&mut self) {
+        // The queue only ever starts when the person presses Start
+        // (the green play button or File > Start Queue). Loading a
+        // file (Add Source, Browse, Search Files, drag-and-drop or
+        // applying a preset) never starts it.
         if self.current.is_none() {
+            self.queue_running = true;
             self.start_next();
         }
     }
 
     fn start_next(&mut self) {
+        if !self.queue_running {
+            return;
+        }
         let next = self
             .jobs
             .iter()
             .position(|j| j.status == "Ready");
         let Some(idx) = next else {
             self.current = None;
+            self.queue_running = false;
             self.rx = None;
             return;
         };
@@ -2171,6 +2297,7 @@ impl App {
         self.elapsed = 0.0;
         self.paused = false;
         self.pending_finish = None;
+        self.encode_note.clear();
 
         // Re-apply path mapping (rules may have changed since the job was
         // queued): swap the source only when the mapped file exists or the
@@ -2235,11 +2362,15 @@ impl App {
         }
         self.rx = None;
         self.progress = if success { 1.0 } else { self.progress };
-        // Move on to the next Ready job automatically.
-        self.start_next();
+        // Move on to the next Ready job, but only while the queue is
+        // still running from the person's Start press.
+        if self.queue_running {
+            self.start_next();
+        }
     }
 
     fn stop_encoding(&mut self) {
+        self.queue_running = false;
         if let Some(idx) = self.current.take() {
             if let Some(job) = self.jobs.get_mut(idx) {
                 job.status = "Ready".into();
@@ -2264,8 +2395,12 @@ impl App {
         if self.current.is_none() || self.paused {
             return;
         }
+        // The elapsed clock runs in real encodes too, not just in
+        // preview mode: it used to stay at 00:00:00 for the whole
+        // conversion (only the simulated branch advanced it), which
+        // also froze the "Remaining" estimate derived from it.
+        self.elapsed += dt;
         if self.simulated {
-            self.elapsed += dt;
             self.progress = (self.elapsed / 9.0).clamp(0.0, 1.0);
             if self.progress >= 1.0 {
                 self.finish_current(true);
@@ -2275,7 +2410,12 @@ impl App {
             loop {
                 match rx.try_recv() {
                     Ok(EncodeMsg::Progress(p)) => {
-                        self.progress = p.clamp(0.0, 1.0);
+                        // Never let the bar jump backwards (a new
+                        // pass or a stray report must not rewind it).
+                        self.progress = self.progress.max(p.clamp(0.0, 1.0));
+                    }
+                    Ok(EncodeMsg::Note(note)) => {
+                        self.encode_note = note;
                     }
                     Ok(EncodeMsg::Finished(ok)) => {
                         finished = Some(ok);
@@ -2301,8 +2441,44 @@ impl App {
         self.ffmpeg_path = find_tool("ffmpeg");
         self.ffprobe_path = find_tool("ffprobe");
         self.ffmpeg_available = self.ffmpeg_path.is_some();
+        // A freshly installed ffmpeg may bring graphics-card encoders
+        // with it, so look again.
+        self.gpu_info = match &self.ffmpeg_path {
+            Some(exe) => detect_gpu(exe),
+            None => GpuInfo::default(),
+        };
         if self.ffmpeg_available && self.current.is_none() {
             self.simulated = false;
+        }
+    }
+
+    /// One plain-English line describing graphics-card encoding on
+    /// this PC right now, for the Queue toolbar, the Encoding panel
+    /// and Export Settings.
+    fn gpu_status_line(&self) -> String {
+        if !self.ffmpeg_available {
+            return "Graphics-card encoding needs FFmpeg (Help > Install FFmpeg)."
+                .to_string();
+        }
+        if self.gpu_info.encoders.is_empty() {
+            return "No graphics-card encoder was found in FFmpeg — files encode on the regular processor."
+                .to_string();
+        }
+        let name = if self.gpu_info.name.is_empty() {
+            "graphics card".to_string()
+        } else {
+            self.gpu_info.name.clone()
+        };
+        if self.gpu_enabled {
+            format!(
+                "Graphics card: {} ready — GPU encoding on.",
+                name
+            )
+        } else {
+            format!(
+                "Graphics card: {} found — GPU encoding is off.",
+                name
+            )
         }
     }
 
@@ -2369,6 +2545,8 @@ impl App {
             self.set_split_disc = job.split_disc.clone();
             self.set_split_parts = job.split_parts.max(2);
             self.set_authoring = job.authoring_export.clone();
+            self.set_use_gpu = job.use_gpu;
+            self.set_gpu_engine = job.gpu_engine.clone();
             self.settings_job = Some(idx);
         }
     }
@@ -2397,6 +2575,8 @@ impl App {
                 job.split_parts = self.set_split_parts;
                 job.split_seconds = 0.0;
                 job.authoring_export = self.set_authoring.clone();
+                job.use_gpu = self.set_use_gpu;
+                job.gpu_engine = self.set_gpu_engine.clone();
                 if job.status == "Done" || job.status == "Failed" {
                     job.status = "Ready".into();
                 }
@@ -3282,6 +3462,400 @@ fn video_encoder_for_format(format: &str) -> &'static str {
     }
 }
 
+/// Which of the known hardware encoders appear in one
+/// `ffmpeg -encoders` listing. Pure text matching, so it can be
+/// tested without a real ffmpeg.
+fn parse_hw_encoders(listing: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in listing.lines() {
+        for token in line.split_whitespace() {
+            if HW_ENCODER_NAMES.contains(&token) && !found.iter().any(|e| e == token) {
+                found.push(token.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// Run `ffmpeg -encoders` on the given executable and return the
+/// hardware encoders it offers (empty when ffmpeg cannot be run).
+fn detect_hw_encoders(ffmpeg_exe: &str) -> Vec<String> {
+    match Command::new(ffmpeg_exe)
+        .args(["-hide_banner", "-encoders"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) => parse_hw_encoders(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Encoder detection is cached per ffmpeg executable: an encode runs
+/// on a background thread and must not re-list encoders for every job.
+static HW_ENCODER_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(String, Vec<String>)>>> =
+    std::sync::OnceLock::new();
+
+fn hw_encoders_cached(ffmpeg_exe: &str) -> Vec<String> {
+    let cache = HW_ENCODER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((exe, encoders)) = guard.as_ref() {
+            if exe == ffmpeg_exe {
+                return encoders.clone();
+            }
+        }
+    }
+    let encoders = detect_hw_encoders(ffmpeg_exe);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((ffmpeg_exe.to_string(), encoders.clone()));
+    }
+    encoders
+}
+
+/// A friendly name for this PC's graphics card, best effort: NVIDIA's
+/// own tool first, then the operating system's display adapter name,
+/// then the encoder family that ffmpeg reported.
+fn detect_gpu_name(encoders: &[String]) -> String {
+    // NVIDIA: nvidia-smi ships with the driver and answers at once.
+    if let Ok(out) = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name",
+            "--format=csv,noheader",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name.lines().next().unwrap_or(&name).trim().to_string();
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_VideoController | Select-Object -First 1 -ExpandProperty Name)",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !name.is_empty() {
+                    // The first adapter on a laptop is often the power-
+                    // saving integrated one; still the honest answer
+                    // for "the" display card is good enough here, and
+                    // encoder choice is driven by ffmpeg's own list.
+                    return name.lines().next().unwrap_or(&name).trim().to_string();
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("system_profiler")
+            .args(["SPDisplaysDataType"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let line = line.trim();
+                    if let Some(rest) = line.strip_prefix("Chipset Model:") {
+                        let name = rest.trim();
+                        if !name.is_empty() {
+                            return name.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("lspci")
+            .args(["-nn"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let l = line.to_lowercase();
+                    if l.contains("vga") || l.contains("3d controller") || l.contains("display") {
+                        if let Some(idx) = line.find(':') {
+                            if let Some(idx2) = line[idx + 1..].find(':') {
+                                let name = line[idx + 1 + idx2 + 1..].trim();
+                                // Drop the "[1002:...]" ids lspci -nn adds.
+                                let name = name.split('[').next().unwrap_or(name).trim();
+                                if !name.is_empty() {
+                                    return name.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fall back to the family ffmpeg itself reported.
+    for (suffix, label) in [
+        ("_nvenc", "NVIDIA graphics card"),
+        ("_qsv", "Intel graphics"),
+        ("_amf", "AMD graphics"),
+        ("_videotoolbox", "Apple graphics"),
+        ("_vaapi", "Graphics card (VAAPI)"),
+    ] {
+        if encoders.iter().any(|e| e.ends_with(suffix)) {
+            return label.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Full start-up detection for one ffmpeg executable.
+fn detect_gpu(ffmpeg_exe: &str) -> GpuInfo {
+    let encoders = hw_encoders_cached(ffmpeg_exe);
+    let name = detect_gpu_name(&encoders);
+    GpuInfo { name, encoders }
+}
+
+/// Pick the hardware encoder for a software encoder name, honouring
+/// the chosen family (`engine`) and what ffmpeg actually offers
+/// (`available`). "Auto" prefers NVIDIA, then Intel, then AMD, then
+/// Apple, then Linux VAAPI. Returns None when the format has no
+/// hardware encoder or none of the candidates is available — the
+/// caller then uses the software encoder, so the picture is always
+/// encoded one way or another.
+fn pick_gpu_encoder(cpu_encoder: &str, engine: &str, available: &[String]) -> Option<String> {
+    let candidates: &[&str] = match cpu_encoder {
+        "libx264" => &[
+            "h264_nvenc",
+            "h264_qsv",
+            "h264_amf",
+            "h264_videotoolbox",
+            "h264_vaapi",
+        ],
+        "libx265" => &[
+            "hevc_nvenc",
+            "hevc_qsv",
+            "hevc_amf",
+            "hevc_videotoolbox",
+            "hevc_vaapi",
+        ],
+        "libaom-av1" => &[
+            "av1_nvenc",
+            "av1_qsv",
+            "av1_amf",
+            "av1_videotoolbox",
+            "av1_vaapi",
+        ],
+        "libvpx-vp9" => &["vp9_qsv", "vp9_vaapi"],
+        "prores_ks" => &["prores_videotoolbox"],
+        _ => &[],
+    };
+    let wanted_suffix = if engine.to_lowercase().contains("nvidia") {
+        Some("_nvenc")
+    } else if engine.to_lowercase().contains("intel") {
+        Some("_qsv")
+    } else if engine.to_lowercase().contains("amd") {
+        Some("_amf")
+    } else if engine.to_lowercase().contains("apple") || engine.to_lowercase().contains("videotoolbox") {
+        Some("_videotoolbox")
+    } else if engine.to_lowercase().contains("vaapi") || engine.to_lowercase().contains("linux") {
+        Some("_vaapi")
+    } else {
+        None
+    };
+    candidates
+        .iter()
+        .filter(|c| wanted_suffix.map(|s| c.ends_with(s)).unwrap_or(true))
+        .find(|c| available.iter().any(|a| a == *c))
+        .map(|c| c.to_string())
+}
+
+/// The hardware encoder this job should use, if any: none for stream
+/// copy, image sequences, audio-only jobs and formats with no
+/// hardware encoder, and none when the job (or the master switch it
+/// copied) has graphics-card encoding off.
+fn gpu_job_eligible(job: &Job) -> bool {
+    job.use_gpu
+        && job.export_video
+        && !is_stream_copy_quality(&job.quality)
+        && !is_audio_only_format(&job.format)
+        && !is_image_sequence_format(&job.format)
+        && !matches!(
+            video_encoder_for_format(&job.format),
+            "gif" | "mpeg2video" | "mpeg4" | "dnxhd" | "png" | "mjpeg" | "tiff" | "dpx"
+        )
+}
+
+fn gpu_encoder_for_job(job: &Job, available: &[String]) -> Option<String> {
+    if !gpu_job_eligible(job) {
+        return None;
+    }
+    let cpu = video_encoder_for_format(&job.format);
+    pick_gpu_encoder(cpu, &job.gpu_engine, available)
+}
+
+/// ffmpeg arguments for a hardware (GPU) encoder. Quality modes map
+/// onto each family's own controls: constant-quality for VBR choices
+/// (`-cq` on NVENC, `-global_quality` on Quick Sync, `-qp_i/-qp_p` on
+/// AMF, `-q:v` on VideoToolbox) and the target bitrate (with its
+/// caps already applied by the caller) for target-bitrate modes.
+fn push_hw_encoder_args(
+    args: &mut Vec<String>,
+    encoder: &str,
+    job: &Job,
+    target_mode: bool,
+    vbitrate: u32,
+    crf: u32,
+) {
+    let quality = job.quality.to_lowercase();
+    let is_uhd = job.format.to_lowercase().contains("uhd")
+        || job.width >= 3800;
+    let vbr = format!("{}k", vbitrate);
+    let target_args = |args: &mut Vec<String>| {
+        args.push("-b:v".into());
+        args.push(vbr.clone());
+        args.push("-maxrate".into());
+        args.push(vbr.clone());
+        args.push("-bufsize".into());
+        args.push(format!("{}k", vbitrate * 2));
+    };
+    if encoder.ends_with("_nvenc") {
+        args.push("-preset".into());
+        args.push(
+            if quality.contains("highest") {
+                "p7"
+            } else if quality.contains("medium") {
+                "p3"
+            } else if quality.contains("low") {
+                "p1"
+            } else if quality.contains("match source") {
+                "p4"
+            } else {
+                "p5"
+            }
+            .into(),
+        );
+        if !quality.contains("low") {
+            args.push("-tune".into());
+            args.push("hq".into());
+        }
+        if is_uhd && encoder.starts_with("hevc") {
+            args.push("-pix_fmt".into());
+            args.push("yuv420p10le".into());
+            args.push("-profile:v".into());
+            args.push("main10".into());
+            args.push("-tag:v".into());
+            args.push("hvc1".into());
+        } else {
+            args.push("-pix_fmt".into());
+            args.push("yuv420p".into());
+        }
+        if target_mode {
+            target_args(args);
+        } else {
+            args.push("-b:v".into());
+            args.push("0".into());
+            args.push("-cq".into());
+            args.push(crf.to_string());
+        }
+    } else if encoder.ends_with("_qsv") {
+        args.push("-preset".into());
+        args.push(
+            if quality.contains("highest") {
+                "slow"
+            } else if quality.contains("medium") {
+                "fast"
+            } else if quality.contains("low") {
+                "veryfast"
+            } else {
+                "medium"
+            }
+            .into(),
+        );
+        args.push("-pix_fmt".into());
+        args.push("yuv420p".into());
+        if target_mode {
+            target_args(args);
+        } else {
+            args.push("-global_quality".into());
+            args.push(crf.to_string());
+        }
+    } else if encoder.ends_with("_amf") {
+        args.push("-quality".into());
+        args.push(
+            if quality.contains("highest") {
+                "quality"
+            } else if quality.contains("low") {
+                "speed"
+            } else {
+                "balanced"
+            }
+            .into(),
+        );
+        args.push("-pix_fmt".into());
+        args.push("yuv420p".into());
+        if target_mode {
+            args.push("-rc".into());
+            args.push("vbr_peak".into());
+            target_args(args);
+        } else {
+            args.push("-rc".into());
+            args.push("cqp".into());
+            args.push("-qp_i".into());
+            args.push(crf.to_string());
+            args.push("-qp_p".into());
+            args.push(crf.to_string());
+        }
+    } else if encoder.ends_with("_videotoolbox") {
+        args.push("-pix_fmt".into());
+        args.push("yuv420p".into());
+        if target_mode {
+            args.push("-b:v".into());
+            args.push(vbr);
+        } else {
+            args.push("-q:v".into());
+            args.push(
+                if quality.contains("highest") {
+                    "85"
+                } else if quality.contains("medium") {
+                    "60"
+                } else if quality.contains("low") {
+                    "45"
+                } else {
+                    "70"
+                }
+                .into(),
+            );
+        }
+        if encoder.starts_with("hevc") && is_uhd {
+            args.push("-tag:v".into());
+            args.push("hvc1".into());
+        }
+    } else if encoder.ends_with("_vaapi") {
+        args.push("-pix_fmt".into());
+        args.push("yuv420p".into());
+        if target_mode {
+            target_args(args);
+        } else {
+            args.push("-qp".into());
+            args.push(crf.to_string());
+        }
+    }
+}
+
 fn audio_encoder_for_codec(codec: &str) -> &'static str {
     let c = codec.to_lowercase();
     // Atmos first: E-AC-3 JOC must not fall through to plain AC-3, and
@@ -3838,9 +4412,102 @@ fn sequence_output_path(dst: &str, format: &str) -> String {
     }
 }
 
+/// H.264 level for a transport-stream (Blu-ray/AVCHD/M2TS) encode,
+/// chosen from the output size and frame rate actually being encoded
+/// so high-frame-rate pictures (e.g. a 50 fps 1080p source kept at
+/// its own rate) do not break the level's macroblock-rate limit the
+/// way a fixed Level 4.1 would (x264 warns "MB rate ... > level
+/// limit" and strict players reject the stream).
+fn ts_x264_level(job: &Job) -> &'static str {
+    let (w, h) = spec_frame_size(&job.format, job.width, job.height, &job.fps);
+    let fps: f32 = parse_fps_value(&job.fps)
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(25.0);
+    let mb_rate = (((w + 15) / 16).max(1) as f32) * (((h + 15) / 16).max(1) as f32) * fps;
+    if mb_rate > 522_240.0 {
+        "5.0"
+    } else if mb_rate > 245_760.0 {
+        "4.2"
+    } else {
+        "4.1"
+    }
+}
+
+/// The source video frame rate from ffprobe (e.g. "50/1" -> 50.0),
+/// used to give "var. fps" (Match Source) transport-stream jobs the
+/// real rate before encoding, so the H.264 level and the output
+/// timing are right for high-frame-rate sources.
+fn probe_source_fps(ffprobe_exe: &str, src: &str) -> Option<f32> {
+    if ffprobe_exe.trim().is_empty() {
+        return None;
+    }
+    let out = Command::new(ffprobe_exe)
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=avg_frame_rate",
+            "-of",
+            "csv=p=0",
+            src,
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let s = text.trim();
+    if let Some((n, d)) = s.split_once('/') {
+        let n: f32 = n.trim().parse().ok()?;
+        let d: f32 = d.trim().parse().ok()?;
+        if n > 0.0 && d > 0.0 {
+            return Some(n / d);
+        }
+        return None;
+    }
+    s.parse::<f32>().ok().filter(|v| *v > 0.0)
+}
+
+/// A plain frame-rate label for a probed rate ("29.97 fps", "50 fps").
+fn fps_label(fps: f32) -> String {
+    let known: [(f32, &str); 9] = [
+        (23.976, "23.976"),
+        (24.0, "24"),
+        (25.0, "25"),
+        (29.97, "29.97"),
+        (30.0, "30"),
+        (48.0, "48"),
+        (50.0, "50"),
+        (59.94, "59.94"),
+        (60.0, "60"),
+    ];
+    for (v, name) in known {
+        if (fps - v).abs() < 0.15 {
+            return format!("{} fps", name);
+        }
+    }
+    format!("{} fps", fps.round())
+}
+
 /// Build the ffmpeg argument list for a job. `pass` is 0 for a normal encode,
 /// 1 for the silent first pass of a two-pass encode and 2 for its second pass.
 fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<String> {
+    build_ffmpeg_args_gpu(job, output, pass, passlog, None)
+}
+
+/// Build the argument list, optionally using a hardware (GPU) encoder
+/// instead of the software one. `gpu_encoder` comes from
+/// `gpu_encoder_for_job`; None means the regular processor. Hardware
+/// encoders have no libx264-style two-pass mode, so callers run them
+/// in a single pass even for two-pass quality choices (the target
+/// bitrate or constant quality still applies).
+fn build_ffmpeg_args_gpu(
+    job: &Job,
+    output: &str,
+    pass: u8,
+    passlog: &str,
+    gpu_encoder: Option<&str>,
+) -> Vec<String> {
     let fmt = job.format.to_lowercase();
     let audio_only = is_audio_only_format(&job.format);
     let image_seq = is_image_sequence_format(&job.format) && !audio_only;
@@ -3853,16 +4520,24 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
     let want_video = job.export_video && !audio_only && pass != 255;
     let want_audio = job.export_audio && !image_seq && !is_gif && pass != 1 && !is_m2v;
 
-    let mut args: Vec<String> = vec![
-        "-y".into(),
-        "-nostdin".into(),
-        "-i".into(),
-        job.source.clone(),
-    ];
+    let mut args: Vec<String> = vec!["-y".into(), "-nostdin".into()];
+    // Linux VAAPI needs its device created before the input; the
+    // other hardware encoders (NVENC, Quick Sync, AMF, VideoToolbox)
+    // set up their own device when the encoder is opened.
+    if let Some(enc) = gpu_encoder {
+        if enc.ends_with("_vaapi") {
+            args.push("-init_hw_device".into());
+            args.push("vaapi=hw:/dev/dri/renderD128".into());
+            args.push("-filter_hw_device".into());
+            args.push("hw".into());
+        }
+    }
+    args.push("-i".into());
+    args.push(job.source.clone());
 
     if want_video {
-        let encoder = if stream_copy {
-            "copy"
+        let encoder: String = if stream_copy {
+            "copy".into()
         } else if image_seq {
             match format_ext(&job.format) {
                 "png" => "png",
@@ -3871,11 +4546,14 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
                 "dpx" => "dpx",
                 _ => "png",
             }
+            .into()
+        } else if let Some(hw) = gpu_encoder {
+            hw.to_string()
         } else {
-            video_encoder_for_format(&job.format)
+            video_encoder_for_format(&job.format).into()
         };
         args.push("-c:v".into());
-        args.push(encoder.into());
+        args.push(encoder.clone());
 
         // Filters: scale to the chosen size (even dimensions) and, when a
         // fixed frame rate was picked, convert to that frame rate.
@@ -3892,6 +4570,13 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
             if !stream_copy && (is_gif || image_seq || !job.fps.to_lowercase().starts_with("var")) {
                 filters.push(format!("fps={}", fps));
             }
+        }
+        // VAAPI encodes from device frames, so the scaled software
+        // picture is uploaded to the graphics card at the end of the
+        // filter chain.
+        if !stream_copy && encoder.ends_with("_vaapi") {
+            filters.push("format=nv12".into());
+            filters.push("hwupload".into());
         }
         if !filters.is_empty() {
             args.push("-vf".into());
@@ -3924,7 +4609,7 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
             "medium"
         };
 
-        match encoder {
+        match encoder.as_str() {
             "libx264" => {
                 args.push("-preset".into());
                 args.push(speed.into());
@@ -3934,7 +4619,7 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
                     args.push("-profile:v".into());
                     args.push("high".into());
                     args.push("-level".into());
-                    args.push("4.1".into());
+                    args.push(ts_x264_level(job).into());
                 }
                 if target_mode {
                     args.push("-b:v".into());
@@ -4059,10 +4744,20 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
                 args.push("-loop".into());
                 args.push("0".into());
             }
+            e if e.ends_with("_nvenc")
+                || e.ends_with("_qsv")
+                || e.ends_with("_amf")
+                || e.ends_with("_videotoolbox")
+                || e.ends_with("_vaapi") =>
+            {
+                push_hw_encoder_args(&mut args, e, job, target_mode, vbitrate, crf);
+            }
             _ => {}
         }
 
-        if pass == 1 || pass == 2 {
+        // Two-pass bookkeeping is a software-encoder feature; the
+        // hardware encoders run in one pass (see run_one_encode).
+        if gpu_encoder.is_none() && (pass == 1 || pass == 2) {
             args.push("-pass".into());
             args.push(pass.to_string());
             args.push("-passlogfile".into());
@@ -4090,11 +4785,29 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
     }
 
     if want_audio {
-        let encoder = if stream_copy {
+        let mut encoder = if stream_copy {
             "copy"
         } else {
             audio_encoder_for_codec(&job.audio_codec)
         };
+        // A Blu-ray/M2TS transport stream cannot carry generic PCM
+        // (pcm_s16le/pcm_s24le): FFmpeg either refuses it ("not
+        // currently supported by any muxer") or writes it as an
+        // unplayable private stream with no sound a player can
+        // decode. Blu-ray PCM must go in as pcm_bluray. This only
+        // applies when the sound really lands in a transport
+        // stream — authoring-export audio files (.wav/.ac3) keep
+        // plain PCM.
+        let out_name_l = output.to_lowercase();
+        let out_is_ts = out_name_l.ends_with(".mts")
+            || out_name_l.ends_with(".m2ts")
+            || out_name_l.ends_with(".ts");
+        if !stream_copy
+            && (out_is_ts || (is_ts_format(&job.format) && job.export_video))
+            && encoder.starts_with("pcm_")
+        {
+            encoder = "pcm_bluray";
+        }
         args.push("-c:a".into());
         args.push(encoder.into());
         if encoder != "copy" {
@@ -4133,6 +4846,9 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
                 let mut rate = job.audio_sample_rate;
                 if fmt.contains("dvd") {
                     rate = 48000; // DVD sound is 48 kHz
+                }
+                if encoder == "pcm_bluray" && !matches!(rate, 48000 | 96000 | 192000) {
+                    rate = 48000; // Blu-ray PCM is 48/96/192 kHz only
                 }
                 if rate > 0 {
                     args.push("-ar".into());
@@ -4209,29 +4925,138 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
     args
 }
 
+/// How far into the media one piece of ffmpeg output reports the
+/// encode has got, in seconds. Understands both report styles:
+/// the machine-readable `-progress` blocks (`out_time_us=` /
+/// `out_time_ms=` — both are really microseconds despite the name)
+/// and the human stats line (`... time=HH:MM:SS.ss ...`). When a
+/// piece holds several `time=` values the last one wins, as it is
+/// the newest.
+fn ffmpeg_segment_secs(segment: &str) -> Option<f32> {
+    for key in ["out_time_us=", "out_time_ms="] {
+        if let Some(pos) = segment.find(key) {
+            let token = segment[pos + key.len()..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            if let Ok(v) = token.parse::<f64>() {
+                if v >= 0.0 {
+                    return Some((v / 1_000_000.0) as f32);
+                }
+            }
+            // A negative/garbled value at the very start: keep
+            // looking at the stats form below rather than guessing.
+        }
+    }
+    let pos = segment.rfind("time=")?;
+    let rest = &segment[pos + 5..];
+    let token = rest.split_whitespace().next().unwrap_or("");
+    parse_ffmpeg_time(token.trim_end_matches(['\r', '\n']))
+}
+
+/// The media length ffmpeg prints in its input header
+/// (`Duration: HH:MM:SS.ss, ...`). Used when ffprobe/the built-in
+/// probe could not tell us the length, so progress can still be
+/// shown instead of sitting at 0% for the whole encode.
+fn ffmpeg_segment_duration(segment: &str) -> Option<f32> {
+    let pos = segment.find("Duration:")?;
+    let rest = &segment[pos + "Duration:".len()..];
+    let token = rest
+        .trim_start()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    parse_ffmpeg_time(token)
+}
+
+/// Feed every piece of an ffmpeg stderr stream to `on_segment` as
+/// soon as it arrives.
+///
+/// This is the fix for the frozen progress bar: ffmpeg's stats
+/// line ends with a carriage return (`\r`), not a newline, so the
+/// old `BufRead::lines()` reader waited for a `\n` that rarely
+/// came and reported nothing until the encode was nearly over.
+/// Read raw chunks instead and split on either ending, keeping a
+/// partial tail for the next chunk. Returns false only when the
+/// callback asks to stop (the receiver went away).
+fn pump_ffmpeg_progress<R: Read>(reader: R, on_segment: &mut dyn FnMut(&str) -> bool) -> bool {
+    let mut reader = reader;
+    let mut pending = String::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                while let Some(idx) = pending.find(|c| c == '\r' || c == '\n') {
+                    let segment: String = pending.drain(..=idx).collect();
+                    let segment = segment.trim_end_matches(['\r', '\n']);
+                    if !segment.is_empty() && !on_segment(segment) {
+                        return false;
+                    }
+                }
+                // ffmpeg lines are short; a very long unterminated
+                // tail is handed over anyway rather than growing
+                // without bound.
+                if pending.len() > 8192 {
+                    let segment = std::mem::take(&mut pending);
+                    if !on_segment(segment.trim()) {
+                        return false;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let tail = pending.trim();
+    if !tail.is_empty() {
+        return on_segment(tail);
+    }
+    true
+}
+
 fn run_ffmpeg_pass(exe: &str, args: &[String], total_secs: f32, offset: f32, scale: f32, tx: &mpsc::Sender<EncodeMsg>) -> bool {
-    let mut child = match Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+    // Ask ffmpeg for machine-readable progress blocks on stderr as
+    // well as its usual stats line; both are parsed below, so the
+    // bar keeps moving whichever form a given build emits.
+    let mut full_args: Vec<String> = vec!["-progress".into(), "pipe:2".into()];
+    full_args.extend(args.iter().cloned());
+    let mut child = match Command::new(exe).args(&full_args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(_) => return false,
     };
-    if let Some(stderr) = child.stderr.take() {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if let Some(pos) = line.find("time=") {
-                let rest = &line[pos + 5..];
-                let token = rest.split_whitespace().next().unwrap_or("");
-                if let Some(secs) = parse_ffmpeg_time(token) {
-                    if total_secs > 0.0 {
-                        let p = (offset + scale * (secs / total_secs)).clamp(0.0, 1.0);
+    let mut total = total_secs;
+    let mut last_permille: i32 = -1;
+    let keep_going = if let Some(stderr) = child.stderr.take() {
+        pump_ffmpeg_progress(stderr, &mut |segment| {
+            if total <= 0.0 {
+                if let Some(d) = ffmpeg_segment_duration(segment) {
+                    if d > 0.0 {
+                        total = d;
+                    }
+                }
+            }
+            if total > 0.0 {
+                if let Some(secs) = ffmpeg_segment_secs(segment) {
+                    let p = (offset + scale * (secs / total)).clamp(0.0, 1.0);
+                    // Report each changed tenth of a percent once;
+                    // ffmpeg repeats the same time in several lines.
+                    let permille = (p * 1000.0).round() as i32;
+                    if permille != last_permille {
+                        last_permille = permille;
                         if tx.send(EncodeMsg::Progress(p)).is_err() {
-                            let _ = child.kill();
-                            break;
+                            return false;
                         }
                     }
                 }
             }
-        }
+            true
+        })
+    } else {
+        true
+    };
+    if !keep_going {
+        let _ = child.kill();
     }
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
@@ -4250,8 +5075,21 @@ fn run_one_encode(
 ) -> bool {
     let encoder = video_encoder_for_format(&job.format);
     let two_pass_capable = matches!(encoder, "libx264" | "libx265" | "mpeg2video" | "libvpx-vp9" | "libaom-av1" | "mpeg4");
+    // Graphics-card encode when the job asks for it and this ffmpeg
+    // offers a hardware encoder for the format. The encoder list is
+    // detected once per ffmpeg executable and cached.
+    let gpu_encoder = if gpu_job_eligible(job) {
+        let available = hw_encoders_cached(ffmpeg_exe);
+        gpu_encoder_for_job(job, &available)
+    } else {
+        None
+    };
+    // Hardware encoders run in a single pass, so a two-pass choice
+    // becomes a one-pass graphics-card encode at the same bitrate /
+    // quality instead of two slow passes.
     let two_pass = job.quality.to_lowercase().contains("2-pass")
         && two_pass_capable
+        && gpu_encoder.is_none()
         && job.export_video
         && !is_audio_only_format(&job.format)
         && !is_image_sequence_format(&job.format);
@@ -4264,6 +5102,27 @@ fn run_one_encode(
             run_ffmpeg_pass(ffmpeg_exe, &args2, total_secs, offset + scale * 0.5, scale * 0.5, tx)
         } else {
             false
+        }
+    } else if let Some(hw) = &gpu_encoder {
+        let _ = tx.send(EncodeMsg::Note(format!(
+            "Encoding on the graphics card ({}).",
+            GpuInfo::family_label(hw)
+        )));
+        let args = build_ffmpeg_args_gpu(job, out_path, 0, "", Some(hw));
+        if run_ffmpeg_pass(ffmpeg_exe, &args, total_secs, offset, scale, tx) {
+            true
+        } else {
+            // The graphics card could not do this encode (no such
+            // device, an old driver, a format quirk...). Finish the
+            // file on the regular processor instead of failing, and
+            // say so in the Encoding panel. The output is rewritten
+            // from scratch (`-y`), so no half-written GPU file remains.
+            let _ = tx.send(EncodeMsg::Note(
+                "The graphics card could not encode this file, so the regular processor is finishing it instead."
+                    .into(),
+            ));
+            let args = build_ffmpeg_args(job, out_path, 0, "");
+            run_ffmpeg_pass(ffmpeg_exe, &args, total_secs, offset, scale, tx)
         }
     } else {
         let args = build_ffmpeg_args(job, out_path, 0, "");
@@ -4294,6 +5153,14 @@ fn run_ffmpeg_encode(job: Job, tx: mpsc::Sender<EncodeMsg>, ffmpeg_exe: &str, ff
         let _ = std::fs::create_dir_all(parent);
     }
     let mut job = job;
+    // Transport-stream jobs at "var. fps" (Match Source rate) need the
+    // source's real frame rate before encoding: a 50 fps source would
+    // otherwise be squeezed into a Level 4.1 picture it cannot fit.
+    if is_ts_format(&job.format) && job.fps.trim().to_lowercase().starts_with("var") {
+        if let Some(f) = probe_source_fps(ffprobe_exe, &src) {
+            job.fps = fps_label(f);
+        }
+    }
     // Splitting: work out the segment length now that the duration (and
     // so the disc-fit/equal-parts maths) is known.
     job.split_seconds = split_seconds_for(&job, total_secs);
@@ -5281,28 +6148,45 @@ fn probe_duration_secs(path: &str, ffprobe_exe: &str) -> f32 {
 /// Run one ffmpeg tool pass, reporting SplitMsg progress from the
 /// `time=` lines ffmpeg writes. Returns whether ffmpeg succeeded.
 fn run_tool_pass(exe: &str, args: &[String], total_secs: f32, tx: &mpsc::Sender<SplitMsg>) -> bool {
-    let mut child = match Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+    // Same progress feed as the main encoder (see run_ffmpeg_pass):
+    // machine-readable blocks plus the stats line, split on '\r'
+    // as well as '\n' so updates arrive during the run.
+    let mut full_args: Vec<String> = vec!["-progress".into(), "pipe:2".into()];
+    full_args.extend(args.iter().cloned());
+    let mut child = match Command::new(exe).args(&full_args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(_) => return false,
     };
-    if let Some(stderr) = child.stderr.take() {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
-            if let Some(pos) = line.find("time=") {
-                let rest = &line[pos + 5..];
-                let token = rest.split_whitespace().next().unwrap_or("");
-                if let Some(secs) = parse_ffmpeg_time(token) {
-                    if total_secs > 0.0 {
-                        let p = (secs / total_secs).clamp(0.0, 1.0);
+    let mut total = total_secs;
+    let mut last_permille: i32 = -1;
+    let keep_going = if let Some(stderr) = child.stderr.take() {
+        pump_ffmpeg_progress(stderr, &mut |segment| {
+            if total <= 0.0 {
+                if let Some(d) = ffmpeg_segment_duration(segment) {
+                    if d > 0.0 {
+                        total = d;
+                    }
+                }
+            }
+            if total > 0.0 {
+                if let Some(secs) = ffmpeg_segment_secs(segment) {
+                    let p = (secs / total).clamp(0.0, 1.0);
+                    let permille = (p * 1000.0).round() as i32;
+                    if permille != last_permille {
+                        last_permille = permille;
                         if tx.send(SplitMsg::Progress(p)).is_err() {
-                            let _ = child.kill();
-                            break;
+                            return false;
                         }
                     }
                 }
             }
-        }
+            true
+        })
+    } else {
+        true
+    };
+    if !keep_going {
+        let _ = child.kill();
     }
     child.wait().map(|s| s.success()).unwrap_or(false)
 }
@@ -6535,6 +7419,17 @@ fn logo_pixels() -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
+/// The picture sized for the window/taskbar icon. Windows icons are
+/// at most 256x256; handing the window the full 1024x1024 picture
+/// left the icon blank, so it is scaled down to the largest standard
+/// icon size first. None when the picture cannot be read.
+fn window_icon_pixels() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(LOGO_JPEG).ok()?.to_rgba8();
+    let img = image::imageops::resize(&img, 256, 256, image::imageops::FilterType::Lanczos3);
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
 /// The picture the person attached for the start-up splash (a round badge
 /// with a transparent background, so it sits nicely on the blue glow).
 const SPLASH_PNG: &[u8] = include_bytes!("../assets/picture-3.png");
@@ -7131,7 +8026,9 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([900.0, 600.0]);
     // The attached picture is also the window's icon (title bar and
     // taskbar button), so the program is recognisable at a glance.
-    if let Some((rgba, width, height)) = logo_pixels() {
+    // Scaled to 256x256 first: the full-size picture made Windows
+    // show a blank icon.
+    if let Some((rgba, width, height)) = window_icon_pixels() {
         viewport = viewport.with_icon(egui::IconData { rgba, width, height });
     }
     if screenshot_mode {
@@ -7263,7 +8160,12 @@ impl eframe::App for App {
         self.tick_encoding(dt);
         self.tick_file_search();
         self.tick_splitter();
-        if self.search_searching || self.sp_running {
+        // Keep repainting while an encode runs, even if the
+        // Encoding panel is closed/hidden: progress messages are
+        // drained in tick_encoding above, but with no frame being
+        // drawn they would sit unseen and the bar (and the queue
+        // status) would look frozen until something else repainted.
+        if self.search_searching || self.sp_running || (self.current.is_some() && !self.paused) {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
 
@@ -7617,7 +8519,27 @@ impl eframe::App for App {
                         // small icons shown in the captured window.
                         // spacer to the right side
                         let avail = ui.available_width();
-                        ui.add_space((avail - 330.0).max(0.0));
+                        ui.add_space((avail - 430.0).max(0.0));
+                        // Graphics-card (GPU) encoding: the master
+                        // switch for jobs added from now on, applied
+                        // at once to everything already queued. The
+                        // chosen card family lives in Export Settings.
+                        let gpu_label = self.t("Use GPU");
+                        let gpu_resp = ui.checkbox(
+                            &mut self.gpu_enabled,
+                            egui::RichText::new(gpu_label)
+                                .size(11.0)
+                                .color(pal.text),
+                        );
+                        if gpu_resp.clicked() {
+                            let on = self.gpu_enabled;
+                            let engine = self.gpu_engine.clone();
+                            for queued in &mut self.jobs {
+                                queued.use_gpu = on;
+                                queued.gpu_engine = engine.clone();
+                            }
+                        }
+                        gpu_resp.on_hover_text(self.gpu_status_line());
                         let auto_label = self.t("Auto-Encode Watch Folders");
                         ui.checkbox(&mut self.auto_encode, egui::RichText::new(auto_label).size(11.0).color(pal.text));
                         let stop_enabled = self.is_encoding();
@@ -7834,12 +8756,19 @@ impl eframe::App for App {
                                 );
                             }
                             let pct = (self.progress * 100.0) as u32;
+                            // If ffmpeg has not reported a position
+                            // yet (its length is still unknown), say
+                            // so instead of showing a stuck-looking
+                            // 0% - the elapsed clock below is moving.
+                            let pct_text = if self.paused {
+                                format!("{}%  (Paused)", pct)
+                            } else if !self.simulated && self.progress <= 0.001 && self.elapsed > 2.0 {
+                                "Working... (no percentage yet)".to_string()
+                            } else {
+                                format!("{}%", pct)
+                            };
                             child.label(
-                                egui::RichText::new(format!(
-                                    "{}%{}",
-                                    pct,
-                                    if self.paused { "  (Paused)" } else { "" }
-                                ))
+                                egui::RichText::new(pct_text)
                                 .size(11.5)
                                 .color(pal.text),
                             );
@@ -7853,7 +8782,11 @@ impl eframe::App for App {
                             child.horizontal(|ui| {
                                 ui.label(egui::RichText::new(format!("Elapsed: {}", fmt_time(elapsed_s))).size(11.0).color(pal.muted));
                                 ui.add_space(18.0);
-                                ui.label(egui::RichText::new(format!("Remaining: {}", fmt_time(remaining_s))).size(11.0).color(pal.muted));
+                                ui.label(egui::RichText::new(if self.progress > 0.001 {
+                                    format!("Remaining: {}", fmt_time(remaining_s))
+                                } else {
+                                    "Remaining: --".to_string()
+                                }).size(11.0).color(pal.muted));
                                 ui.add_space(18.0);
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -7864,6 +8797,14 @@ impl eframe::App for App {
                                     .color(pal.muted),
                                 );
                             });
+                            if !self.encode_note.is_empty() {
+                                child.add_space(2.0);
+                                child.label(
+                                    egui::RichText::new(self.encode_note.clone())
+                                        .size(10.5)
+                                        .color(pal.muted),
+                                );
+                            }
                             if !self.ffmpeg_available || self.simulated {
                                 child.add_space(2.0);
                                 child.label(
@@ -7898,6 +8839,16 @@ impl eframe::App for App {
                             content.min.y + content.height() * 0.17,
                         );
                         pill_text(ui, center, self.t("Not currently encoding."), &pal);
+                        // Under the pill, whether this PC can encode
+                        // on its graphics card right now.
+                        let gpu_line = self.gpu_status_line();
+                        ui.painter().text(
+                            egui::pos2(center.x, center.y + 26.0),
+                            Align2::CENTER_CENTER,
+                            gpu_line,
+                            FontId::proportional(11.0),
+                            pal.muted,
+                        );
                     }
                 }
 
@@ -9452,6 +10403,56 @@ impl App {
                     );
                 }
                 ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.set_use_gpu,
+                        "Use graphics card (GPU) to encode faster",
+                    );
+                });
+                if self.set_use_gpu {
+                    ui.horizontal(|ui| {
+                        ui.label("Graphics card:");
+                        let cur = self.set_gpu_engine.clone();
+                        egui::ComboBox::from_id_source("set_gpu_engine")
+                            .selected_text(cur)
+                            .width(295.0)
+                            .show_ui(ui, |ui| {
+                                for e in GPU_ENGINES {
+                                    ui.selectable_value(&mut self.set_gpu_engine, e.to_string(), e);
+                                }
+                            });
+                    });
+                    // What will actually happen on this PC for the
+                    // format selected above.
+                    let picked = pick_gpu_encoder(
+                        video_encoder_for_format(&self.set_format.clone()),
+                        &self.set_gpu_engine.clone(),
+                        &self.gpu_info.encoders,
+                    );
+                    let gpu_note = match (&picked, self.ffmpeg_available) {
+                        (Some(enc), _) => {
+                            let card = if self.gpu_info.name.is_empty() {
+                                GpuInfo::family_label(enc).to_string()
+                            } else {
+                                self.gpu_info.name.clone()
+                            };
+                            format!(
+                                "Ready on this PC: {} ({}). If the card cannot encode this file, the regular processor finishes it automatically.",
+                                card,
+                                GpuInfo::family_label(enc)
+                            )
+                        }
+                        (None, false) => {
+                            "FFmpeg is not installed yet, so the graphics card cannot be checked. Install FFmpeg (Help menu) and this will use the card when it can."
+                                .to_string()
+                        }
+                        (None, true) => {
+                            "No graphics-card encoder for this format was found in FFmpeg on this PC, so this file will encode on the regular processor."
+                                .to_string()
+                        }
+                    };
+                    ui.label(egui::RichText::new(gpu_note).size(11.0).color(pal.muted));
+                }
+                ui.horizontal(|ui| {
                     ui.label("Frame size:");
                     let cur_size = format!("{}x{}", self.set_width, self.set_height);
                     egui::ComboBox::from_id_source("set_size")
@@ -9545,6 +10546,8 @@ impl App {
                         split_parts: self.set_split_parts,
                         split_seconds: 0.0,
                         authoring_export: self.set_authoring.clone(),
+                        use_gpu: self.set_use_gpu,
+                        gpu_engine: self.set_gpu_engine.clone(),
                     };
                     let (info, src_size) = match self
                         .settings_job
@@ -9731,6 +10734,8 @@ impl App {
                         split_parts: self.set_split_parts,
                         split_seconds: 0.0,
                         authoring_export: self.set_authoring.clone(),
+                        use_gpu: self.set_use_gpu,
+                        gpu_engine: self.set_gpu_engine.clone(),
                     };
                     let src_path = PathBuf::from(&snap.source);
                     let info = probe_media(&src_path, self.ffprobe_path.as_deref());
@@ -10818,11 +11823,109 @@ mod tests {
             split_parts: 2,
             split_seconds: 0.0,
             authoring_export: "None".into(),
+            use_gpu: false,
+            gpu_engine: "Auto".into(),
         }
     }
 
     fn joined(args: &[String]) -> String {
         args.join(" ")
+    }
+
+    /// A reader that dribbles out a few bytes at a time, so a
+    /// progress segment straddles read chunks (as a real pipe does).
+    struct DribbleReader {
+        data: Vec<u8>,
+        pos: usize,
+    }
+    impl std::io::Read for DribbleReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(buf.len()).min(5);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn ffmpeg_progress_arrives_on_carriage_returns() {
+        // Regression test for the frozen progress bar: ffmpeg's
+        // stats line ends with '\r', and a reader waiting for '\n'
+        // (BufRead::lines) reported nothing until the encode ended.
+        let input = "frame=   25 time=00:00:01.00 bitrate=1000k\r\
+                     frame=   50 time=00:00:02.00 bitrate=1000k\r\
+                     out_time_us=3000000\nprogress=continue\n";
+        let mut seen_secs: Vec<f32> = Vec::new();
+        let mut durations: Vec<f32> = Vec::new();
+        let reader = DribbleReader {
+            data: input.as_bytes().to_vec(),
+            pos: 0,
+        };
+        let kept_going = pump_ffmpeg_progress(reader, &mut |segment| {
+            if let Some(s) = ffmpeg_segment_secs(segment) {
+                seen_secs.push(s);
+            }
+            if let Some(d) = ffmpeg_segment_duration(segment) {
+                durations.push(d);
+            }
+            true
+        });
+        assert!(kept_going);
+        assert_eq!(seen_secs, vec![1.0, 2.0, 3.0]);
+        assert!(durations.is_empty());
+    }
+
+    #[test]
+    fn ffmpeg_progress_parsers_read_both_report_styles() {
+        // -progress block values are microseconds even when the
+        // key says "ms".
+        assert_eq!(ffmpeg_segment_secs("out_time_us=1500000"), Some(1.5));
+        assert_eq!(ffmpeg_segment_secs("out_time_ms=2500000"), Some(2.5));
+        // Stats line: the last time= in a piece is the newest.
+        assert_eq!(
+            ffmpeg_segment_secs("frame=1 time=00:00:01.00  time=00:01:00.50 bitrate=x"),
+            Some(60.5)
+        );
+        assert_eq!(ffmpeg_segment_secs("no progress here"), None);
+        // Length from ffmpeg's own header, for when no probe ran.
+        assert_eq!(
+            ffmpeg_segment_duration("  Duration: 01:02:03.25, start: 0.000000, bitrate: 1 kb/s"),
+            Some(3723.25)
+        );
+        assert_eq!(ffmpeg_segment_duration("Stream #0:0: Video: h264"), None);
+    }
+
+    #[test]
+    fn real_encode_clock_advances_and_bar_never_rewinds() {
+        // Regression test: in a real (ffmpeg) encode the elapsed
+        // clock used to stay at zero, and a stray lower report
+        // could rewind the bar.
+        let mut app = App::new(None, false, false, false, false, false, false, false, false, false, false);
+        let mut j = job("H.264", "Target Bitrate (1-Pass)", "AAC", "Stereo (2.0)", 256, 48000, 8000);
+        j.status = "Encoding".into();
+        app.jobs = vec![j];
+        app.selected_job = Some(0);
+        app.current = Some(0);
+        app.simulated = false;
+        app.queue_running = true;
+        let (tx, rx) = mpsc::channel();
+        app.rx = Some(rx);
+        tx.send(EncodeMsg::Progress(0.4)).unwrap();
+        tx.send(EncodeMsg::Progress(0.3)).unwrap(); // stray lower report
+        app.tick_encoding(0.5);
+        assert!((app.elapsed - 0.5).abs() < 0.001, "elapsed {}", app.elapsed);
+        assert!((app.progress - 0.4).abs() < 0.001, "progress {}", app.progress);
+        tx.send(EncodeMsg::Progress(0.9)).unwrap();
+        app.tick_encoding(0.25);
+        assert!((app.elapsed - 0.75).abs() < 0.001, "elapsed {}", app.elapsed);
+        assert!((app.progress - 0.9).abs() < 0.001, "progress {}", app.progress);
+        // Paused: neither clock nor bar moves.
+        app.paused = true;
+        app.tick_encoding(1.0);
+        assert!((app.elapsed - 0.75).abs() < 0.001);
     }
 
     #[test]
@@ -10884,7 +11987,121 @@ mod tests {
         assert!(a1.contains("-an"), "{}", a1);
         let a2 = joined(&build_ffmpeg_args(&j, "out.m2ts", 2, "log"));
         assert!(a2.contains("-pass 2"), "{}", a2);
-        assert!(a2.contains("pcm_s24le"), "{}", a2);
+        // Blu-ray PCM in an .m2ts must be pcm_bluray: generic
+        // pcm_s24le is refused by the muxer or written unplayably.
+        assert!(a2.contains("pcm_bluray"), "{}", a2);
+        assert!(!a2.contains("pcm_s24le"), "{}", a2);
+    }
+
+    #[test]
+    fn gpu_pick_prefers_nvenc_and_honours_the_chosen_family() {
+        let avail: Vec<String> = [
+            "h264_qsv",
+            "h264_nvenc",
+            "hevc_nvenc",
+            "av1_amf",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Auto: NVIDIA first.
+        assert_eq!(
+            pick_gpu_encoder("libx264", "Auto", &avail).as_deref(),
+            Some("h264_nvenc")
+        );
+        // Explicit choices are honoured...
+        assert_eq!(
+            pick_gpu_encoder("libx264", "Intel (Quick Sync)", &avail).as_deref(),
+            Some("h264_qsv")
+        );
+        assert_eq!(
+            pick_gpu_encoder("libaom-av1", "AMD (AMF)", &avail).as_deref(),
+            Some("av1_amf")
+        );
+        // ...and never silently substituted with another family.
+        assert_eq!(pick_gpu_encoder("libx264", "AMD (AMF)", &avail), None);
+        // Formats without a hardware encoder stay on the processor.
+        assert_eq!(pick_gpu_encoder("mpeg2video", "Auto", &avail), None);
+        assert_eq!(pick_gpu_encoder("libx264", "Auto", &[]), None);
+    }
+
+    #[test]
+    fn gpu_hw_encoder_listing_is_parsed() {
+        let listing = " V..... libx264              libx264 H.264\n \
+                       V....D h264_nvenc           NVIDIA NVENC\n \
+                       V..... hevc_qsv             Intel QSV\n \
+                       A....D aac                  AAC\n";
+        let found = parse_hw_encoders(listing);
+        assert_eq!(found, vec!["h264_nvenc".to_string(), "hevc_qsv".to_string()]);
+    }
+
+    #[test]
+    fn gpu_nvenc_uses_constant_quality_or_target_bitrate() {
+        let mut j = job("H.264", "High Quality (VBR)", "AAC", "Stereo (2.0)", 256, 48000, 8000);
+        j.use_gpu = true;
+        let a = joined(&build_ffmpeg_args_gpu(&j, "out.mp4", 0, "", Some("h264_nvenc")));
+        assert!(a.contains("-c:v h264_nvenc"), "{}", a);
+        assert!(a.contains("-cq 16"), "{}", a);
+        assert!(a.contains("-preset p5"), "{}", a);
+        assert!(!a.contains("libx264"), "{}", a);
+
+        j.quality = "Target Bitrate (1-Pass)".into();
+        let a = joined(&build_ffmpeg_args_gpu(&j, "out.mp4", 0, "", Some("h264_nvenc")));
+        assert!(a.contains("-b:v 8000k"), "{}", a);
+        assert!(!a.contains("-cq"), "{}", a);
+    }
+
+    #[test]
+    fn gpu_qsv_uses_global_quality_and_two_pass_choice_is_single_pass() {
+        let mut j = job("H.264", "Target Bitrate (2-Pass)", "AAC", "Stereo (2.0)", 256, 48000, 8000);
+        j.use_gpu = true;
+        // A two-pass choice on the graphics card is a single pass at
+        // the target bitrate: no -pass bookkeeping is emitted.
+        let a = joined(&build_ffmpeg_args_gpu(&j, "out.mp4", 0, "", Some("h264_qsv")));
+        assert!(a.contains("-c:v h264_qsv"), "{}", a);
+        assert!(a.contains("-b:v 8000k"), "{}", a);
+        assert!(!a.contains("-pass"), "{}", a);
+
+        j.quality = "High Quality (VBR)".into();
+        let a = joined(&build_ffmpeg_args_gpu(&j, "out.mp4", 0, "", Some("h264_qsv")));
+        assert!(a.contains("-global_quality 16"), "{}", a);
+    }
+
+    #[test]
+    fn gpu_off_keeps_the_processor_encoder() {
+        // The test helper job has GPU off; the plain builder must
+        // never pick a hardware encoder on its own.
+        let j = job("H.264", "High Quality (VBR)", "AAC", "Stereo (2.0)", 256, 48000, 8000);
+        assert!(!j.use_gpu);
+        let a = joined(&build_ffmpeg_args(&j, "out.mp4", 0, ""));
+        assert!(a.contains("libx264"), "{}", a);
+        assert!(!a.contains("_nvenc"), "{}", a);
+    }
+
+    #[test]
+    fn blu_ray_pcm_is_pcm_bluray_and_hfr_gets_level_42() {
+        // The Doctor Who test file: 1080p50 with stereo sound, encoded
+        // to Blu-ray with lossless PCM sound.
+        let mut j = job("Blu-ray", "Target Bitrate (1-Pass)", "LPCM Lossless (Blu-ray)", "5.1 Surround", 0, 48000, 25000);
+        let a = joined(&build_ffmpeg_args(&j, "out.m2ts", 0, ""));
+        assert!(a.contains("-c:a pcm_bluray"), "{}", a);
+        assert!(a.contains("-level 4.1"), "25 fps stays Level 4.1: {}", a);
+        // Kept at its own 50 fps rate, 1080p needs Level 4.2.
+        j.fps = "50 fps".into();
+        let a50 = joined(&build_ffmpeg_args(&j, "out.m2ts", 0, ""));
+        assert!(a50.contains("-level 4.2"), "50 fps 1080p needs Level 4.2: {}", a50);
+        assert!(a50.contains("pcm_bluray"), "{}", a50);
+    }
+
+    #[test]
+    fn authoring_audio_file_keeps_plain_pcm() {
+        // The separate audio file of an authoring export is a .wav:
+        // plain PCM belongs there, not Blu-ray PCM.
+        let mut j = job("Blu-ray", "Target Bitrate (2-Pass)", "LPCM Lossless (Blu-ray)", "5.1 Surround", 0, 48000, 25000);
+        j.export_video = false;
+        let a = joined(&build_ffmpeg_args(&j, "out_audio.wav", 0, ""));
+        assert!(a.contains("-c:a pcm_s24le"), "{}", a);
+        assert!(!a.contains("pcm_bluray"), "{}", a);
     }
 
     #[test]
@@ -11369,6 +12586,200 @@ mod tests {
     }
 
     #[test]
+    fn real_ffmpeg_progress_updates_during_encode() {
+        // The frozen-bar regression, end to end: progress messages
+        // must arrive during a real encode (several distinct,
+        // increasing values before Finished), not just at the end.
+        // ffprobe is deliberately withheld so the length has to
+        // come from ffmpeg's own header, as in the reported bug.
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_progress_{}", std::process::id());
+        let src = dir.join(format!("{}_src.mpg", stem));
+        let made = std::process::Command::new(&ff)
+            .args([
+                "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=25:duration=20",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=20",
+                "-c:v", "mpeg2video", "-b:v", "8000k", "-c:a", "ac3", "-b:a", "256k", "-ar", "48000",
+                &src.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let mut j = job("H.264", "Target Bitrate (1-Pass)", "AAC", "Stereo (2.0)", 256, 48000, 8000);
+        j.source = src.to_string_lossy().to_string();
+        j.output = dir.join(format!("{}_out.mp4", stem)).to_string_lossy().to_string();
+        j.width = 1280;
+        j.height = 720;
+        let (tx, rx) = mpsc::channel();
+        let ff_owned = ff.clone();
+        let handle = std::thread::spawn(move || {
+            run_ffmpeg_encode(j, tx, &ff_owned, "");
+        });
+        let mut seen: Vec<f32> = Vec::new();
+        let mut finished: Option<bool> = None;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_secs(120)) {
+            match msg {
+                EncodeMsg::Progress(p) => seen.push(p),
+                EncodeMsg::Note(_) => {}
+                EncodeMsg::Finished(ok) => {
+                    finished = Some(ok);
+                    break;
+                }
+            }
+        }
+        let _ = handle.join();
+        assert_eq!(finished, Some(true));
+        assert!(
+            seen.len() >= 2,
+            "expected progress during the encode, got {:?}",
+            seen
+        );
+        assert!(
+            seen.windows(2).all(|w| w[1] >= w[0]),
+            "progress went backwards: {:?}",
+            seen
+        );
+        assert!(
+            seen.iter().any(|p| *p < 0.99),
+            "no intermediate progress before the end: {:?}",
+            seen
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(dir.join(format!("{}_out.mp4", stem)));
+    }
+
+    #[test]
+    fn real_gpu_encode_finishes_and_reports_the_card() {
+        // End to end on a machine whose ffmpeg lists a hardware
+        // encoder: a GPU job must finish (on the card, or on the
+        // processor if the card refuses) and must report that the
+        // graphics card was used/attempted. Machines whose ffmpeg
+        // has no hardware encoder skip, as do machines without
+        // ffmpeg at all.
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        if pick_gpu_encoder("libx264", "Auto", &detect_hw_encoders(&ff)).is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_gpu_{}", std::process::id());
+        let src = dir.join(format!("{}_src.mpg", stem));
+        let made = std::process::Command::new(&ff)
+            .args([
+                "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25:duration=3",
+                "-c:v", "mpeg2video", "-b:v", "2000k", "-an",
+                &src.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let mut j = job("H.264", "Target Bitrate (1-Pass)", "AAC", "Stereo (2.0)", 128, 48000, 2000);
+        j.source = src.to_string_lossy().to_string();
+        let out_path = dir.join(format!("{}_out.mp4", stem));
+        j.output = out_path.to_string_lossy().to_string();
+        j.width = 640;
+        j.height = 360;
+        j.export_audio = false;
+        j.use_gpu = true;
+        j.gpu_engine = "Auto".into();
+        let (tx, rx) = mpsc::channel();
+        let ff_owned = ff.clone();
+        let handle = std::thread::spawn(move || {
+            run_ffmpeg_encode(j, tx, &ff_owned, "");
+        });
+        let mut notes: Vec<String> = Vec::new();
+        let mut finished: Option<bool> = None;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_secs(120)) {
+            match msg {
+                EncodeMsg::Progress(_) => {}
+                EncodeMsg::Note(n) => notes.push(n),
+                EncodeMsg::Finished(ok) => {
+                    finished = Some(ok);
+                    break;
+                }
+            }
+        }
+        let _ = handle.join();
+        assert_eq!(finished, Some(true), "notes: {:?}", notes);
+        assert!(
+            notes.iter().any(|n| n.contains("graphics card")),
+            "expected a graphics-card note, got {:?}",
+            notes
+        );
+        assert!(
+            std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "GPU encode wrote no output"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn real_gpu_failure_falls_back_to_the_processor() {
+        // ffmpeg's encoder list is not proof a device exists (this
+        // PC's ffmpeg lists AMD AMF but has no AMD card): choosing
+        // that family must still finish the file — on the card where
+        // one truly exists, otherwise on the regular processor.
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        if pick_gpu_encoder("libx264", "AMD (AMF)", &detect_hw_encoders(&ff)).is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_gpu_fallback_{}", std::process::id());
+        let src = dir.join(format!("{}_src.mpg", stem));
+        let made = std::process::Command::new(&ff)
+            .args([
+                "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25:duration=2",
+                "-c:v", "mpeg2video", "-b:v", "2000k", "-an",
+                &src.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let mut j = job("H.264", "Target Bitrate (1-Pass)", "AAC", "Stereo (2.0)", 128, 48000, 2000);
+        j.source = src.to_string_lossy().to_string();
+        let out_path = dir.join(format!("{}_out.mp4", stem));
+        j.output = out_path.to_string_lossy().to_string();
+        j.width = 640;
+        j.height = 360;
+        j.export_audio = false;
+        j.use_gpu = true;
+        j.gpu_engine = "AMD (AMF)".into();
+        let (tx, rx) = mpsc::channel();
+        let ff_owned = ff.clone();
+        let handle = std::thread::spawn(move || {
+            run_ffmpeg_encode(j, tx, &ff_owned, "");
+        });
+        let mut finished: Option<bool> = None;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_secs(120)) {
+            if let EncodeMsg::Finished(ok) = msg {
+                finished = Some(ok);
+                break;
+            }
+        }
+        let _ = handle.join();
+        assert_eq!(finished, Some(true));
+        assert!(std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0) > 0);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
     fn preview_split_and_authoring_write_part_files() {
         let dir = std::env::temp_dir();
         let stem = format!("media_encoder_split_{}", std::process::id());
@@ -11573,6 +12984,69 @@ mod tests {
         for f in [&mv.output, &mj.output] {
             let _ = std::fs::remove_file(f);
         }
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn real_bluray_encode_of_hfr_source_end_to_end() {
+        // A 50 fps 1080p source with stereo sound (the Doctor Who
+        // Blu-ray test file) encodes, at its own rate, to a Blu-ray
+        // .m2ts whose sound is real Blu-ray PCM and whose H.264
+        // level fits the frame rate. Skips (passes) without ffmpeg.
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        let probe = find_tool("ffprobe").unwrap_or_default();
+        if probe.is_empty() {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_bluray_{}", std::process::id());
+        let src = dir.join(format!("{}_src.mkv", stem));
+        let made = std::process::Command::new(&ff)
+            .args([
+                "-y", "-f", "lavfi", "-i", "testsrc=size=1920x1080:rate=50:duration=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-c:a", "aac", "-ac", "2", "-ar", "48000",
+                &src.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let mut j = job("Blu-ray", "Match Source", "LPCM Lossless (Blu-ray)", "Stereo (2.0)", 0, 48000, 25000);
+        j.source = src.to_string_lossy().to_string();
+        j.output = dir.join(format!("{}_1.m2ts", stem)).to_string_lossy().to_string();
+        j.fps = "var. fps".into();
+        let (tx, rx) = mpsc::channel();
+        run_ffmpeg_encode(j.clone(), tx, &ff, &probe);
+        let mut ok = None;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let EncodeMsg::Finished(f) = msg {
+                ok = Some(f);
+                break;
+            }
+        }
+        assert_eq!(ok, Some(true), "Blu-ray encode of the 50 fps source failed");
+        assert!(Path::new(&j.output).is_file(), "{}", j.output);
+        let info = std::process::Command::new(&probe)
+            .args([
+                "-v", "error", "-show_entries",
+                "stream=codec_type,codec_name,level,r_frame_rate", "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&j.output)
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .unwrap_or_default();
+        assert!(info.contains("pcm_bluray"), "sound must be Blu-ray PCM: {}", info);
+        assert!(info.contains("level=42"), "50 fps 1080p needs H.264 Level 4.2: {}", info);
+        assert!(info.contains("r_frame_rate=50/1"), "kept at source rate: {}", info);
+        let _ = std::fs::remove_file(&j.output);
         let _ = std::fs::remove_file(&src);
     }
 

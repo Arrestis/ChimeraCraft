@@ -3,6 +3,20 @@
 A desktop media encoder for converting audio and video: queue files, pick a
 preset, set the output, and press start.
 
+- **Graphics-card (GPU) encoding**: tick **Use GPU** in the queue
+  toolbar (on by default) and H.264, HEVC and AV1 pictures encode on
+  the graphics card instead of the regular processor — much faster.
+  The app detects which hardware encoders the installed FFmpeg offers
+  (NVIDIA NVENC, Intel Quick Sync, AMD AMF, Apple VideoToolbox or
+  Linux VAAPI), shows the card it found (e.g. in the Encoding panel),
+  and lets you pick a preferred card family per file in Export
+  Settings. Constant-quality and target-bitrate choices map onto each
+  card's own controls, two-pass quality choices run as a single
+  graphics-card pass at the same bitrate, and if the card cannot
+  encode a file for any reason the regular processor finishes it
+  automatically (the Encoding panel says so). Stream copy, image
+  sequences and formats without a hardware encoder always use the
+  regular processor path, exactly as before.
 - Queue with per-file format, preset, output file and status
 - Preset browser (audio-only, broadcast, camera, devices, DVD & Blu-ray,
   image sequences, web video and more) with user presets you can save
