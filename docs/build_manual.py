@@ -525,11 +525,9 @@ def story(toc_entries):
     ]))
     st.append(h2("Dolby Atmos shortcuts"))
     st.append(p(
-        "Buttons such as <b>Atmos streaming</b>, <b>Atmos 7.1.4 (MP4)</b>, "
-        "<b>Atmos Blu-ray/MKV TrueHD</b> and <b>Atmos Music</b> fill in a "
-        "matching format, codec, channel layout and bitrate together. Atmos "
-        "height channels travel on top of the bed layout you choose in "
-        "<b>Channels</b>."))
+        "Buttons such as <b>Atmos streaming</b> and <b>Atmos 7.1.4 (MP4)</b> "
+        "fill in a matching format, codec, channels and bitrate; the height "
+        "channels ride on the bed layout in <b>Channels</b>."))
     st.append(PageBreak())
 
     # ================= 6. Presets =================
