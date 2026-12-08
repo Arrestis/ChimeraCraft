@@ -1,0 +1,15 @@
+[package]
+name = "chimeracraft"
+version = "0.1.0"
+edition = "2021"
+
+description = "ChimeraCraft — a desktop media encoder: queue, presets and watch folders for converting audio and video"
+
+[profile.release]
+strip = true
+
+[dependencies]
+eframe = "0.27.2"
+egui = "0.27.2"
+clap = { version = "4.0", features = ["derive"] }
+image = "0.24"

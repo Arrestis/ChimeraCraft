@@ -1,0 +1,56 @@
+# ChimeraCraft
+
+A desktop media encoder for converting audio and video: queue files, pick a
+preset, set the output, and press start.
+
+- Queue with per-file format, preset, output file and status
+- Preset browser (audio-only, broadcast, camera, devices, DVD & Blu-ray,
+  image sequences, web video and more) with user presets you can save
+- Export settings for format, frame size, quality/bitrate and audio
+  (codec, channels, sample rate) — including Dolby Atmos layouts
+- Watch folders that encode new files automatically
+- Splitter/muxer: split by stream copy, join numbered parts, combine
+  separate video+sound files, and demux individual tracks
+- Path mapping rules that relink moved source/output folders
+
+Built with Rust and egui. Real conversions run through ffmpeg, which the
+app finds automatically when installed (it is not bundled):
+
+- Windows: `winget install Gyan.FFmpeg`
+- macOS: `brew install ffmpeg`
+- Linux: `sudo apt install ffmpeg` (or your distro's ffmpeg package)
+
+Without ffmpeg the app still runs in a clearly labelled preview mode.
+
+## Downloads
+
+Ready-made builds for Windows 11 (64-bit x86 and ARM), macOS (Apple silicon
+and Intel) and Linux (x86-64 and ARM64) are on the
+[Releases page](https://github.com/Arrestis/ChimeraCraft/releases). New
+versions are built automatically for every platform — see
+`.github/workflows/release.yml`.
+
+Unzip/extract the download for your system and run `ChimeraCraft`
+(Windows: `ChimeraCraft.exe`). On macOS the app is not notarised: right-click
+it and choose **Open** the first time.
+
+## Building from source
+
+```sh
+cargo build --release
+```
+
+The binary is `target/release/chimeracraft` (Windows: `chimeracraft.exe`).
+Run it with `--screenshot <file.png>` to save a picture of the window and exit.
+
+On Linux you may need the egui/winit development libraries first, e.g. on
+Debian/Ubuntu:
+
+```sh
+sudo apt install libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+  libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
+```
+
+Pushing a tag such as `v0.1.0` (or running the "Release ChimeraCraft"
+workflow manually) builds every platform version and publishes them as a
+GitHub release.

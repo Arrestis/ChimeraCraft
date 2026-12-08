@@ -1,0 +1,204 @@
+name: Release ChimeraCraft
+
+# Publishes downloadable builds of ChimeraCraft for every desktop platform:
+#   Windows 11 64-bit (x86-64 and ARM64)
+#   macOS (Apple silicon and Intel)
+#   Linux (x86-64 and ARM64) - one build per chip type that runs across
+#   mainstream distros (Ubuntu, Debian, Fedora, Arch, ...)
+#
+# Run it by pushing a version tag (e.g. v0.1.0) or manually from the
+# Actions tab ("Run workflow") and typing the tag to create.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create, e.g. v0.1.0"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: chimeracraft.exe
+            out_name: ChimeraCraft.exe
+            package: zip
+            native: true
+          - label: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bin_name: chimeracraft.exe
+            out_name: ChimeraCraft.exe
+            package: zip
+            native: true
+          - label: macos-apple-silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: chimeracraft
+            out_name: ChimeraCraft
+            package: tar.gz
+            native: true
+          - label: macos-intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bin_name: chimeracraft
+            out_name: ChimeraCraft
+            package: tar.gz
+            native: false
+          - label: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bin_name: chimeracraft
+            out_name: ChimeraCraft
+            package: tar.gz
+            native: true
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin_name: chimeracraft
+            out_name: ChimeraCraft
+            package: tar.gz
+            native: true
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Work out the release version
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "VERSION=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=${{ inputs.tag }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libwayland-dev \
+            libgl1-mesa-dev libegl1-mesa-dev
+
+      - name: Install Rust for ${{ matrix.target }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run the tests (native builds only)
+        if: matrix.native
+        run: cargo test --release --target ${{ matrix.target }}
+
+      - name: Build the release program
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Pack the download for ${{ matrix.label }}
+        shell: bash
+        run: |
+          mkdir -p "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" \
+             "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/${{ matrix.out_name }}"
+          cp README.md "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/README.txt"
+
+      - name: Pack the macOS/Linux download (tar.gz)
+        if: matrix.package == 'tar.gz'
+        shell: bash
+        run: tar -czf "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.tar.gz" -C dist "ChimeraCraft-${VERSION}-${{ matrix.label }}"
+
+      - name: Pack the Windows download (zip)
+        if: matrix.package == 'zip'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/ChimeraCraft-$env:VERSION-${{ matrix.label }}" `
+            -DestinationPath "dist/ChimeraCraft-$env:VERSION-${{ matrix.label }}.zip"
+
+      - name: Save the download
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChimeraCraft-${{ matrix.label }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish the GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Work out the release version
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "VERSION=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=${{ inputs.tag }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Gather every platform download
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ChimeraCraft-*
+          merge-multiple: true
+          path: dist
+
+      - name: Make the checksum list and release notes
+        run: |
+          cd dist && sha256sum ChimeraCraft-* > SHA256SUMS.txt && ls -la
+          cat > ../RELEASE_NOTES.md <<'EOF'
+          ## ChimeraCraft downloads
+
+          Pick the file for your computer:
+
+          | Download | For |
+          |---|---|
+          | `ChimeraCraft-<version>-windows-x64.zip` | Windows 11 / 10, 64-bit (Intel/AMD) |
+          | `ChimeraCraft-<version>-windows-arm64.zip` | Windows 11, ARM (Snapdragon/Copilot+ PCs) |
+          | `ChimeraCraft-<version>-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1-M4) |
+          | `ChimeraCraft-<version>-macos-intel.tar.gz` | macOS on Intel Macs |
+          | `ChimeraCraft-<version>-linux-x64.tar.gz` | Linux 64-bit (Ubuntu, Debian, Fedora, Arch, ...) |
+          | `ChimeraCraft-<version>-linux-arm64.tar.gz` | Linux ARM64 (Raspberry Pi 5, ARM laptops/servers) |
+
+          Unzip/extract, then run `ChimeraCraft` (Windows: `ChimeraCraft.exe`).
+
+          **You also need ffmpeg** for real conversions - ChimeraCraft finds it
+          automatically once it is installed:
+          - Windows: `winget install Gyan.FFmpeg`
+          - macOS: `brew install ffmpeg`
+          - Linux: `sudo apt install ffmpeg` (Debian/Ubuntu) or your distro's ffmpeg package
+
+          macOS: the app is not notarised, so right-click it (or first run) and
+          choose **Open** to allow it. `SHA256SUMS.txt` lists checksums for every file.
+          EOF
+
+      - name: Publish the release on GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/* --clobber
+          else
+            gh release create "$VERSION" dist/* \
+              --title "ChimeraCraft $VERSION" \
+              --notes-file RELEASE_NOTES.md \
+              --target "${{ github.sha }}"
+          fi

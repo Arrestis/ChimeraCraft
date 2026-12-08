@@ -1,0 +1,11005 @@
+use clap::Parser;
+use eframe::egui;
+use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
+use std::collections::HashSet;
+use std::sync::mpsc;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// ---------- argument ----------
+#[derive(Parser, Debug)]
+#[command(name = "ChimeraCraft")]
+struct Args {
+    /// Save a picture of the window to this PNG after about 120 frames, then exit.
+    #[arg(long)]
+    screenshot: Option<PathBuf>,
+
+    /// Open the traditional folder-browser window on start (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_browse: bool,
+
+    /// Open Export Settings for the first job on start (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_settings: bool,
+
+    /// Expand the Blu-ray and DVD preset groups on start (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_presets: bool,
+
+    /// Open Export Settings with Dolby Atmos streaming chosen (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_atmos: bool,
+
+    /// Open Export Settings as a DiscCraft disc-split export (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_disc: bool,
+
+    /// Open the Splitter / Muxer window on start (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_splitter: bool,
+
+    /// Open the Splitter / Muxer window in Demux mode on start (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_demux: bool,
+
+    /// Open the About window on start (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_about: bool,
+}
+
+// ---------- colours ----------
+// The whole screen follows the operating system's light/dark setting:
+// dark mode uses the sampled dark palette from the captured window, light
+// mode uses the standard light Windows palette. `dark_palette()` returns
+// the active set; empty fields mean "fall back to the dark value".
+#[derive(Clone, Copy)]
+struct Palette {
+    dark: bool,
+    bg: Color32,
+    panel: Color32,
+    panel_bright: Color32,
+    header_bg: Color32,
+    tab_bg: Color32,
+    tab_active: Color32,
+    border: Color32,
+    focus_border: Color32,
+    text: Color32,
+    muted: Color32,
+    faint_line: Color32,
+    link: Color32,
+    selected_bg: Color32,
+    green: Color32,
+    pill_bg: Color32,
+    title_bg: Color32,
+    title_text: Color32,
+    title_button_hover: Color32,
+    title_button_active: Color32,
+    title_border: Color32,
+    menubar_text: Color32,
+    /// Button fills (darker than the panels they sit on).
+    button_bg: Color32,
+    button_hover: Color32,
+    button_active: Color32,
+}
+
+/// The whole interface is slightly transparent: background-style colours
+/// are drawn at this opacity (70%: 80% minus the extra 10% the person asked
+/// for) so the desktop gently shows through, while text stays fully opaque
+/// and readable.
+const UI_ALPHA: u8 = 179;
+
+fn translucent(c: Color32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), UI_ALPHA)
+}
+
+/// Apply the slight transparency to one palette: the fills that paint
+/// large areas (panels, headers, tabs, buttons, title bar) become a
+/// touch see-through; text and border colours stay solid.
+fn with_ui_transparency(mut pal: Palette) -> Palette {
+    pal.bg = translucent(pal.bg);
+    pal.panel = translucent(pal.panel);
+    pal.panel_bright = translucent(pal.panel_bright);
+    pal.header_bg = translucent(pal.header_bg);
+    pal.tab_bg = translucent(pal.tab_bg);
+    pal.tab_active = translucent(pal.tab_active);
+    pal.selected_bg = translucent(pal.selected_bg);
+    pal.pill_bg = translucent(pal.pill_bg);
+    pal.title_bg = translucent(pal.title_bg);
+    pal.title_button_hover = translucent(pal.title_button_hover);
+    pal.title_button_active = translucent(pal.title_button_active);
+    pal.button_bg = translucent(pal.button_bg);
+    pal.button_hover = translucent(pal.button_hover);
+    pal.button_active = translucent(pal.button_active);
+    pal
+}
+
+fn dark_palette() -> Palette {
+    // TARDIS blue, a shade darker as the person asked: the police-box blue
+    // (#003B6F) family, deepened across the whole screen — dark blue panels,
+    // slightly brighter blue tabs/headers, pale icy text and the warm
+    // lamp-gold focus/link accents from the original.
+    with_ui_transparency(Palette {
+        dark: true,
+        bg: Color32::from_rgb(0x00, 0x14, 0x28),
+        panel: Color32::from_rgb(0x00, 0x20, 0x3c),
+        panel_bright: Color32::from_rgb(0x00, 0x2a, 0x4e),
+        header_bg: Color32::from_rgb(0x00, 0x26, 0x44),
+        tab_bg: Color32::from_rgb(0x00, 0x1a, 0x34),
+        tab_active: Color32::from_rgb(0x00, 0x2e, 0x52),
+        border: Color32::from_rgb(0x00, 0x0a, 0x16),
+        focus_border: Color32::from_rgb(0xe8, 0xb3, 0x3c),
+        text: Color32::from_rgb(0xea, 0xf4, 0xff),
+        muted: Color32::from_rgb(0x9f, 0xc2, 0xe0),
+        faint_line: Color32::from_rgb(0x0c, 0x34, 0x52),
+        link: Color32::from_rgb(0xff, 0xc8, 0x57),
+        selected_bg: Color32::from_rgb(0x00, 0x54, 0x92),
+        green: Color32::from_rgb(0x1e, 0x9e, 0x5f),
+        pill_bg: Color32::from_rgb(0x00, 0x2e, 0x50),
+        title_bg: Color32::from_rgb(0x00, 0x1e, 0x3a),
+        title_text: Color32::from_rgb(0xea, 0xf4, 0xff),
+        title_button_hover: Color32::from_rgb(0x00, 0x25, 0x42),
+        title_button_active: Color32::from_rgb(0x00, 0x34, 0x54),
+        title_border: Color32::from_rgb(0x00, 0x0a, 0x16),
+        menubar_text: Color32::from_rgb(0xea, 0xf4, 0xff),
+        // Buttons darker than the panels: near-black navy at rest, a touch
+        // lighter on hover, still dark when pressed.
+        button_bg: Color32::from_rgb(0x00, 0x12, 0x22),
+        button_hover: Color32::from_rgb(0x00, 0x20, 0x3a),
+        button_active: Color32::from_rgb(0x00, 0x2e, 0x4e),
+    })
+}
+
+fn light_palette() -> Palette {
+    // Deeper TARDIS blue for the OS light theme: blue-tinted panels (a shade
+    // darker than before, as asked), deep police-box blue text, and a very
+    // dark blue menu bar so the whole screen still reads as dark blue.
+    with_ui_transparency(Palette {
+        dark: false,
+        bg: Color32::from_rgb(0xbc, 0xd7, 0xec),
+        panel: Color32::from_rgb(0xd2, 0xe5, 0xf5),
+        panel_bright: Color32::from_rgb(0xea, 0xf3, 0xfb),
+        header_bg: Color32::from_rgb(0xa5, 0xc8, 0xe6),
+        tab_bg: Color32::from_rgb(0xb2, 0xd0, 0xea),
+        tab_active: Color32::from_rgb(0x7a, 0xaf, 0xdd),
+        border: Color32::from_rgb(0x3f, 0x66, 0x8c),
+        focus_border: Color32::from_rgb(0xb0, 0x7d, 0x1e),
+        text: Color32::from_rgb(0x0b, 0x2f, 0x4f),
+        muted: Color32::from_rgb(0x3e, 0x6b, 0x8f),
+        faint_line: Color32::from_rgb(0x9d, 0xbf, 0xdd),
+        link: Color32::from_rgb(0x8a, 0x5a, 0x00),
+        selected_bg: Color32::from_rgb(0x7f, 0xb2, 0xe0),
+        green: Color32::from_rgb(0x0f, 0x7a, 0x3d),
+        pill_bg: Color32::from_rgb(0xa5, 0xc8, 0xe6),
+        title_bg: Color32::from_rgb(0x00, 0x27, 0x47),
+        title_text: Color32::from_rgb(0xea, 0xf4, 0xff),
+        title_button_hover: Color32::from_rgb(0x7a, 0xa0, 0xc6),
+        title_button_active: Color32::from_rgb(0x64, 0x8c, 0xb8),
+        title_border: Color32::from_rgb(0x00, 0x1a, 0x34),
+        menubar_text: Color32::from_rgb(0xea, 0xf4, 0xff),
+        // Buttons darker than the pale panels in light mode too.
+        button_bg: Color32::from_rgb(0x8f, 0xb4, 0xd6),
+        button_hover: Color32::from_rgb(0x78, 0xa0, 0xc8),
+        button_active: Color32::from_rgb(0x68, 0x8f, 0xb8),
+    })
+}
+
+/// egui visuals matching the TARDIS-blue palette, so dialogs, popups,
+/// combo boxes and scrollbars are blue too — not just the custom panels.
+fn tardis_visuals(pal: &Palette) -> egui::Visuals {
+    let mut v = if pal.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = pal.bg;
+    v.window_fill = pal.panel;
+    v.faint_bg_color = pal.panel_bright;
+    v.extreme_bg_color = pal.tab_bg;
+    v.code_bg_color = pal.tab_bg;
+    v.hyperlink_color = pal.link;
+    v.selection.bg_fill = pal.selected_bg;
+    v.selection.stroke = Stroke::new(1.0, pal.focus_border);
+    v.widgets.inactive.bg_fill = pal.button_bg;
+    v.widgets.inactive.weak_bg_fill = pal.button_bg;
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border);
+    v.widgets.hovered.bg_fill = pal.button_hover;
+    v.widgets.hovered.weak_bg_fill = pal.button_hover;
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.focus_border);
+    v.widgets.active.bg_fill = pal.button_active;
+    v.widgets.active.weak_bg_fill = pal.button_active;
+    v.widgets.active.fg_stroke = Stroke::new(1.0, pal.text);
+    v.widgets.active.bg_stroke = Stroke::new(1.0, pal.focus_border);
+    v.widgets.open.bg_fill = pal.button_hover;
+    v.widgets.open.weak_bg_fill = pal.button_bg;
+    v.widgets.open.fg_stroke = Stroke::new(1.0, pal.text);
+    v.widgets.open.bg_stroke = Stroke::new(1.0, pal.focus_border);
+    v.widgets.noninteractive.bg_fill = pal.tab_bg;
+    v.widgets.noninteractive.weak_bg_fill = pal.tab_bg;
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+    v.override_text_color = Some(pal.text);
+    v.window_stroke = Stroke::new(1.0, pal.focus_border);
+    v
+}
+
+// The palette is a plain value: the dark one is used first, and as soon as
+// eframe reports the operating system's theme (usually the first frame),
+// the real OS light/dark choice takes over. `dark_palette()` is the
+// fallback so the first frame is never blank.
+fn active_palette(ctx: &egui::Context) -> Palette {
+    // Optional override for previews: MEDIA_ENCODER_THEME=light|dark.
+    // Unset (the normal case) follows the operating system.
+    if let Ok(v) = std::env::var("MEDIA_ENCODER_THEME") {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "light" => return light_palette(),
+            "dark" => return dark_palette(),
+            _ => {}
+        }
+    }
+    // eframe applies the operating system's light/dark theme to the
+    // visuals (follow_system_theme), so dark_mode tells us the OS choice
+    // — and it updates live when the person flips the Windows setting.
+    if ctx.style().visuals.dark_mode {
+        dark_palette()
+    } else {
+        light_palette()
+    }
+}
+
+// ---------- data ----------
+#[derive(Clone, Debug)]
+struct Job {
+    source: String,
+    format: String,
+    preset: String,
+    output: String,
+    status: String,
+    width: u32,
+    height: u32,
+    fps: String,
+    bitrate_kbps: u32,
+    export_video: bool,
+    export_audio: bool,
+    /// Video quality mode: Highest/High/Medium/Low Quality (VBR), Match Source,
+    /// Target Bitrate (1-Pass) or Target Bitrate (2-Pass).
+    quality: String,
+    /// Audio codec label, e.g. "AAC", "AC-3 (Dolby Digital)", "FLAC Lossless".
+    audio_codec: String,
+    /// Audio channels label: "Mono", "Stereo (2.0)", "5.1 Surround", "7.1 Surround".
+    audio_channels: String,
+    audio_bitrate_kbps: u32,
+    audio_sample_rate: u32,
+    /// Splitting: "Single file (no split)", "Split to fit disc size" or
+    /// "Split into equal parts".
+    split_mode: String,
+    /// Disc capacity label used by "Split to fit disc size" (see
+    /// DISC_TARGETS, e.g. "DVD-9 (8.5 GB)").
+    split_disc: String,
+    /// Number of parts used by "Split into equal parts".
+    split_parts: u32,
+    /// Segment length in seconds, worked out when encoding starts from
+    /// split_mode/split_disc/split_parts and the probed duration.
+    /// 0 = no split (single output file).
+    split_seconds: f32,
+    /// Authoring export: "None", "Adobe Encore" or "DiscCraft". When set,
+    /// video and audio are encoded as separate matching files (plus a
+    /// notes/manifest text file) for import into an authoring program.
+    authoring_export: String,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum RowKind {
+    Group,
+    Preset,
+    Leaf,
+}
+
+#[derive(Clone, Debug)]
+struct PresetRow {
+    name: String,
+    format: String,
+    frame_size: String,
+    frame_rate: String,
+    bitrate: String,
+    level: u8,
+    kind: RowKind,
+    expanded: bool,
+    user_owned: bool,
+    /// Quality / audio settings carried by this preset (empty/0 = none set).
+    quality: String,
+    audio_codec: String,
+    audio_channels: String,
+    audio_bitrate_kbps: u32,
+    audio_sample_rate: u32,
+    /// Splitting/authoring carried by disc presets (see Job).
+    split_mode: String,
+    split_disc: String,
+    split_parts: u32,
+    authoring_export: String,
+}
+
+#[derive(Clone, Debug)]
+struct WatchFolder {
+    folder: String,
+    format: String,
+    preset: String,
+    output_folder: String,
+}
+
+/// One path-mapping rule: paths starting with `from` are rewritten to
+/// start with `to` instead. `scope` is one of PATH_SCOPES.
+#[derive(Clone, Debug)]
+struct PathMapping {
+    from: String,
+    to: String,
+    scope: String,
+    enabled: bool,
+}
+
+const PATH_SCOPES: [&str; 3] = [
+    "Source and output",
+    "Source files only",
+    "Output files only",
+];
+
+/// Rewrite `path` with the longest matching enabled rule for its kind
+/// (source files when `for_output` is false, output files when true).
+/// Matching is case-insensitive and must end at a folder boundary, so
+/// `D:\Videos` does not rewrite `D:\VideosOld\clip.mp4`.
+fn map_path_with_rules(path: &str, mappings: &[PathMapping], for_output: bool) -> String {
+    let norm = path.trim().replace('/', "\\");
+    let lower = norm.to_lowercase();
+    let mut best: Option<(usize, &PathMapping)> = None;
+    for rule in mappings.iter().filter(|r| r.enabled) {
+        let scope_ok = rule.scope == "Source and output"
+            || (for_output && rule.scope == "Output files only")
+            || (!for_output && rule.scope == "Source files only");
+        if !scope_ok {
+            continue;
+        }
+        let from = rule.from.trim().replace('/', "\\");
+        let from_key = from.trim_end_matches('\\').to_lowercase();
+        if from_key.is_empty() {
+            continue;
+        }
+        let hits = lower == from_key || lower.starts_with(&format!("{}\\", from_key));
+        if hits {
+            let len = from_key.len();
+            if best.map(|(l, _)| len > l).unwrap_or(true) {
+                best = Some((len, rule));
+            }
+        }
+    }
+    match best {
+        None => path.to_string(),
+        Some((len, rule)) => {
+            let to = rule.to.trim().replace('/', "\\");
+            let to = to.trim_end_matches('\\').to_string();
+            if to.is_empty() {
+                return path.to_string();
+            }
+            // remainder keeps its original case and leading separator
+            let rest = if norm.len() > len { &norm[len..] } else { "" };
+            format!("{}{}", to, rest)
+        }
+    }
+}
+
+enum EncodeMsg {
+    Progress(f32),
+    Finished(bool),
+}
+
+/// Messages from a Splitter/Muxer run: progress plus a plain-English
+/// result (the parts written, or why it could not be done).
+enum SplitMsg {
+    Progress(f32),
+    Done(bool, String),
+}
+
+#[derive(Clone, Debug)]
+struct FoundFile {
+    path: PathBuf,
+    name: String,
+    folder: String,
+    size: u64,
+    modified: String,
+}
+
+enum SearchMsg {
+    Batch(Vec<FoundFile>),
+    Done { truncated: bool },
+    Failed(String),
+}
+
+const SEARCH_KINDS: [&str; 5] = [
+    "All media files",
+    "Video only",
+    "Audio only",
+    "Images only",
+    "All files",
+];
+
+fn home_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("USERPROFILE") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(p) = std::env::var("HOME") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    PathBuf::from(".")
+}
+
+fn special_folder(name: &str) -> PathBuf {
+    home_dir().join(name)
+}
+
+fn default_search_folder() -> String {
+    for name in ["Videos", "Documents", "Downloads", "Desktop"] {
+        let p = special_folder(name);
+        if p.is_dir() {
+            return p.to_string_lossy().to_string();
+        }
+    }
+    home_dir().to_string_lossy().to_string()
+}
+
+/// 0 = video, 1 = audio, 2 = image, 3 = other
+fn extension_category(path: &Path) -> u8 {
+    let ext = path
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let video = [
+        "mp4", "mov", "mkv", "avi", "wmv", "flv", "f4v", "mpg", "mpeg", "m2ts", "mts", "m4v",
+        "webm", "3gp", "ts", "vob", "rmvb",
+    ];
+    let audio = [
+        "mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "aif", "aiff", "wma", "mid", "midi",
+    ];
+    let image = [
+        "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "dpx", "tga", "webp", "svg",
+    ];
+    if video.contains(&ext.as_str()) {
+        0
+    } else if audio.contains(&ext.as_str()) {
+        1
+    } else if image.contains(&ext.as_str()) {
+        2
+    } else {
+        3
+    }
+}
+
+fn kind_matches(path: &Path, kind: usize) -> bool {
+    let cat = extension_category(path);
+    match kind {
+        1 => cat == 0,
+        2 => cat == 1,
+        3 => cat == 2,
+        4 => true,
+        _ => cat != 3,
+    }
+}
+
+fn fmt_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn fmt_modified(t: SystemTime) -> String {
+    let Ok(dur) = t.duration_since(UNIX_EPOCH) else {
+        return String::new();
+    };
+    let secs = dur.as_secs() as i64;
+    let days = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400);
+    // civil-from-days (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y,
+        m,
+        d,
+        tod / 3600,
+        (tod % 3600) / 60
+    )
+}
+
+/// Drives on this computer (Windows: C:\, D:\, ...), for the "This PC" view.
+fn list_drives() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut drives = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let p = PathBuf::from(format!("{}:\\", letter as char));
+            if p.exists() {
+                drives.push(p);
+            }
+        }
+        if drives.is_empty() {
+            drives.push(home_dir());
+        }
+        return drives;
+    }
+    #[allow(unreachable_code)]
+    vec![home_dir()]
+}
+
+/// Ancestor chain of a folder, root first, e.g. [C:\, C:\Videos, C:\Videos\Clips].
+fn path_ancestors_list(current: &str) -> Vec<PathBuf> {
+    if current.trim().is_empty() {
+        return Vec::new();
+    }
+    let p = PathBuf::from(current);
+    let mut chain: Vec<PathBuf> = Vec::new();
+    let mut cur: Option<&Path> = Some(p.as_path());
+    while let Some(c) = cur {
+        if c.as_os_str().is_empty() {
+            break;
+        }
+        chain.push(c.to_path_buf());
+        cur = c.parent();
+    }
+    chain.reverse();
+    chain
+}
+
+fn draw_folder_icon(painter: &egui::Painter, center: egui::Pos2) {
+    let body = Rect::from_min_size(
+        egui::pos2(center.x - 9.0, center.y - 5.0),
+        Vec2::new(19.0, 13.0),
+    );
+    let tab = Rect::from_min_size(egui::pos2(center.x - 9.0, center.y - 9.0), Vec2::new(9.0, 5.0));
+    let fill = Color32::from_rgb(0xdc, 0xb1, 0x4a);
+    painter.rect_filled(tab, 1.0, fill);
+    painter.rect_filled(body, 1.5, fill);
+    painter.rect_stroke(body, 1.5, Stroke::new(1.0, Color32::from_rgb(0x8a, 0x6a, 0x24)));
+}
+
+fn draw_file_icon(painter: &egui::Painter, center: egui::Pos2, path: &Path, pal: &Palette) {
+    let page = Rect::from_min_size(
+        egui::pos2(center.x - 6.5, center.y - 8.0),
+        Vec2::new(13.0, 16.0),
+    );
+    let page_fill = if pal.dark {
+        Color32::from_rgb(0xd8, 0xd8, 0xd8)
+    } else {
+        Color32::from_rgb(0xff, 0xff, 0xff)
+    };
+    painter.rect_filled(page, 1.5, page_fill);
+    painter.rect_stroke(page, 1.5, Stroke::new(1.0, pal.muted));
+    let band = match extension_category(path) {
+        0 => Color32::from_rgb(0x5b, 0x8d, 0xd9), // video = blue
+        1 => pal.green, // audio = green
+        2 => Color32::from_rgb(0xb0, 0x7a, 0xc8), // image = purple
+        _ => Color32::from_rgb(0x8a, 0x8a, 0x8a),
+    };
+    painter.rect_filled(
+        Rect::from_min_size(page.min, Vec2::new(13.0, 4.5)),
+        1.5,
+        band,
+    );
+}
+
+fn run_file_search(
+    root: PathBuf,
+    query: String,
+    kind: usize,
+    recursive: bool,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::Sender<SearchMsg>,
+) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    if !root.exists() {
+        let _ = tx.send(SearchMsg::Failed(format!(
+            "That folder does not exist: {}",
+            root.to_string_lossy()
+        )));
+        return;
+    }
+    let q = query.trim().to_lowercase();
+    let mut batch: Vec<FoundFile> = Vec::new();
+    let mut found: usize = 0;
+    let mut truncated = false;
+    let mut check_file = |path: &Path, batch: &mut Vec<FoundFile>, found: &mut usize| {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !q.is_empty() && !name.to_lowercase().contains(&q) {
+            return;
+        }
+        if !kind_matches(path, kind) {
+            return;
+        }
+        let (size, modified) = match std::fs::metadata(path) {
+            Ok(md) => (
+                md.len(),
+                md.modified().map(fmt_modified).unwrap_or_default(),
+            ),
+            Err(_) => (0, String::new()),
+        };
+        let folder = path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        batch.push(FoundFile {
+            path: path.to_path_buf(),
+            name,
+            folder,
+            size,
+            modified,
+        });
+        *found += 1;
+    };
+
+    if root.is_file() {
+        check_file(&root, &mut batch, &mut found);
+    } else {
+        let mut stack: Vec<PathBuf> = vec![root];
+        'outer: while let Some(dir) = stack.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if recursive {
+                        stack.push(path);
+                    }
+                } else if path.is_file() {
+                    check_file(&path, &mut batch, &mut found);
+                    if batch.len() >= 200 {
+                        let to_send = std::mem::take(&mut batch);
+                        if tx.send(SearchMsg::Batch(to_send)).is_err() {
+                            return;
+                        }
+                    }
+                    if found >= 5000 {
+                        truncated = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    if !batch.is_empty() {
+        let _ = tx.send(SearchMsg::Batch(batch));
+    }
+    if !cancel.load(Ordering::Relaxed) {
+        let _ = tx.send(SearchMsg::Done { truncated });
+    }
+}
+
+const FORMATS: [&str; 33] = [
+    "H.264 (Legacy)",
+    "H.264",
+    "Atmos MP4 (E-AC-3 JOC)",
+    "Atmos MKV (TrueHD)",
+    "H.265 (HEVC)",
+    "H.265 (HEVC) in MKV",
+    "MKV (Matroska)",
+    "AV1",
+    "WebM (VP9)",
+    "MPEG-4",
+    "Apple ProRes",
+    "DNxHR (MOV)",
+    "MPEG-2 DVD",
+    "MPEG-2 Broadcast",
+    "Blu-ray",
+    "Blu-ray UHD 4K",
+    "AVCHD",
+    "MTS (AVCHD)",
+    "M2TS Transport Stream",
+    "MP3 Audio",
+    "AAC Audio",
+    "FLAC Audio (Lossless)",
+    "WAV Audio",
+    "AIFF Audio",
+    "Ogg Vorbis Audio",
+    "Opus Audio",
+    "AC-3 Audio",
+    "DTS Audio",
+    "GIF",
+    "PNG Sequence",
+    "JPEG Sequence",
+    "TIFF Sequence",
+    "DPX Sequence",
+];
+
+const QUALITY_MODES: [&str; 8] = [
+    "Highest Quality (VBR)",
+    "High Quality (VBR)",
+    "Medium Quality (VBR)",
+    "Low Quality (VBR)",
+    "Match Source",
+    "Target Bitrate (1-Pass)",
+    "Target Bitrate (2-Pass)",
+    // Keep the sound and picture exactly as they are — only the
+    // container changes (e.g. remux a camera .mts to .mkv/.mp4).
+    "Stream Copy (No Re-encode)",
+];
+
+/// True when this quality choice copies the source streams unchanged
+/// (a remux), instead of encoding them again.
+fn is_stream_copy_quality(quality: &str) -> bool {
+    let q = quality.to_lowercase();
+    q.contains("stream copy") || q.contains("no re-encode")
+}
+
+const AUDIO_CODECS: [&str; 18] = [
+    "Copy from source (unchanged)",
+    "AAC",
+    "Dolby Atmos (E-AC-3 JOC)",
+    "Dolby Atmos (TrueHD, copy from source)",
+    "Dolby Atmos (AC-3 core, copy from source)",
+    "MP3",
+    "AC-3 (Dolby Digital)",
+    "DTS",
+    "DTS-HD Master Audio (copy from source)",
+    "TrueHD Lossless (copy from source)",
+    "LPCM Lossless (Blu-ray)",
+    "FLAC Lossless",
+    "WAV PCM 24-bit",
+    "WAV PCM 16-bit",
+    "AIFF PCM",
+    "Ogg Vorbis",
+    "Opus",
+    "MPEG Audio (MP2)",
+];
+
+const AUDIO_CHANNEL_CHOICES: [&str; 8] = [
+    "Mono",
+    "Stereo (2.0)",
+    "5.1 Surround",
+    "7.1 Surround",
+    "Atmos 5.1.2",
+    "Atmos 5.1.4",
+    "Atmos 7.1.4",
+    "Atmos 9.1.6",
+];
+
+/// ffmpeg channel-layout name for an Atmos choice, e.g. "5.1.4"
+/// (bed channels first, then the height channels).
+fn atmos_layout(channels: &str) -> Option<&'static str> {
+    if channels.contains("9.1.6") {
+        Some("9.1.6")
+    } else if channels.contains("7.1.4") {
+        Some("7.1.4")
+    } else if channels.contains("7.1.2") {
+        Some("7.1.2")
+    } else if channels.contains("5.1.4") {
+        Some("5.1.4")
+    } else if channels.contains("5.1.2") {
+        Some("5.1.2")
+    } else {
+        None
+    }
+}
+
+fn is_dolby_atmos_codec(codec: &str) -> bool {
+    codec.to_lowercase().contains("dolby atmos")
+}
+
+fn is_atmos_joc_codec(codec: &str) -> bool {
+    let c = codec.to_lowercase();
+    c.contains("dolby atmos") && (c.contains("e-ac-3") || c.contains("joc"))
+}
+
+const AUDIO_RATES: [u32; 4] = [44100, 48000, 96000, 192000];
+
+fn channel_count(channels: &str) -> u32 {
+    // For Atmos choices this is the bed channel count (the encoded
+    // channels); the height objects travel as metadata on top of the bed.
+    if let Some(layout) = atmos_layout(channels) {
+        return match layout {
+            "9.1.6" => 10,
+            "7.1.4" | "7.1.2" => 8,
+            _ => 6,
+        };
+    }
+    if channels.contains("7.1") {
+        8
+    } else if channels.contains("5.1") {
+        6
+    } else if channels.contains("Mono") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Sensible default audio for a format, used when a job is created from the
+/// format list (presets carry their own audio and override this).
+fn default_audio_for_format(format: &str) -> (String, String, u32, u32) {
+    let f = format.to_lowercase();
+    if f.contains("atmos") && f.contains("mkv") {
+        ("Dolby Atmos (TrueHD, copy from source)".into(), "Atmos 7.1.4".into(), 0, 48000)
+    } else if f.contains("atmos") {
+        ("Dolby Atmos (E-AC-3 JOC)".into(), "Atmos 5.1.4".into(), 768, 48000)
+    } else if f.contains("blu-ray uhd") || f.contains("uhd") {
+        ("TrueHD Lossless (copy from source)".into(), "5.1 Surround".into(), 0, 48000)
+    } else if f.contains("m2ts") {
+        // Blu-ray-style transport stream files (.m2ts).
+        ("AC-3 (Dolby Digital)".into(), "5.1 Surround".into(), 640, 48000)
+    } else if f.contains("mts") {
+        // Camera AVCHD files (.mts): AC-3 surround is what players and
+        // cameras most commonly carry in this container.
+        ("AC-3 (Dolby Digital)".into(), "5.1 Surround".into(), 384, 48000)
+    } else if f.contains("blu-ray") || f.contains("avchd") {
+        ("LPCM Lossless (Blu-ray)".into(), "5.1 Surround".into(), 0, 48000)
+    } else if f.contains("dvd") {
+        ("AC-3 (Dolby Digital)".into(), "5.1 Surround".into(), 448, 48000)
+    } else if f.contains("mp3") {
+        ("MP3".into(), "Stereo (2.0)".into(), 320, 48000)
+    } else if f.contains("aac") {
+        ("AAC".into(), "Stereo (2.0)".into(), 320, 48000)
+    } else if f.contains("flac") {
+        ("FLAC Lossless".into(), "Stereo (2.0)".into(), 0, 48000)
+    } else if f.contains("wav") {
+        ("WAV PCM 24-bit".into(), "Stereo (2.0)".into(), 0, 48000)
+    } else if f.contains("aiff") {
+        ("AIFF PCM".into(), "Stereo (2.0)".into(), 0, 48000)
+    } else if f.contains("ogg") {
+        ("Ogg Vorbis".into(), "Stereo (2.0)".into(), 256, 48000)
+    } else if f.contains("opus") {
+        ("Opus".into(), "Stereo (2.0)".into(), 256, 48000)
+    } else if f.contains("ac-3") || f.contains("ac3") {
+        ("AC-3 (Dolby Digital)".into(), "5.1 Surround".into(), 640, 48000)
+    } else if f.contains("dts") && !f.contains("dts-hd") {
+        ("DTS".into(), "5.1 Surround".into(), 1536, 48000)
+    } else if f.contains("gif") || f.contains("sequence") || f.contains("png") || f.contains("jpeg") || f.contains("tiff") || f.contains("dpx") {
+        ("AAC".into(), "Stereo (2.0)".into(), 192, 48000)
+    } else {
+        ("AAC".into(), "Stereo (2.0)".into(), 256, 48000)
+    }
+}
+
+fn is_audio_only_format(format: &str) -> bool {
+    let f = format.to_lowercase();
+    f.contains("mp3 audio")
+        || f.contains("aac audio")
+        || f.contains("flac")
+        || f.contains("wav audio")
+        || f.contains("aiff")
+        || f.contains("ogg vorbis audio")
+        || f.contains("opus audio")
+        || f.contains("ac-3 audio")
+        || f.contains("dts audio")
+}
+
+fn is_image_sequence_format(format: &str) -> bool {
+    let f = format.to_lowercase();
+    f.contains("sequence") || f.contains("bitmap") || f.contains("targa")
+}
+
+fn is_disc_format(format: &str) -> bool {
+    let f = format.to_lowercase();
+    f.contains("blu-ray") || f.contains("dvd") || f.contains("avchd") || f.contains("m2ts") || f.contains("mts")
+}
+
+/// True for MPEG transport-stream outputs (.mts/.m2ts): camera AVCHD
+/// files and Blu-ray transport streams. These always use the mpegts
+/// muxer with H.264 High profile settings.
+fn is_ts_format(format: &str) -> bool {
+    let f = format.to_lowercase();
+    f.contains("mts") || f.contains("m2ts") || f.contains("avchd") || f.contains("blu-ray")
+}
+
+/// Short plain-English note about the limits players (and discs) impose,
+/// shown in Export Settings for disc formats. Uses standard published
+/// DVD / Blu-ray constraints, not values copied from the original.
+fn disc_limit_note(format: &str) -> Option<&'static str> {
+    let f = format.to_lowercase();
+    if f.contains("uhd") {
+        Some("UHD Blu-ray spec: 3840x2160 HEVC Main10 (10-bit), video up to 82,000 kbps, video+sound up to about 128,000 kbps, files end in .m2ts (BD-50/66/100). Sound is usually TrueHD or DTS-HD copied from the source. These limits are applied for you.")
+    } else if f.contains("blu-ray") || f.contains("m2ts transport") {
+        Some("Blu-ray spec: H.264 up to 40,000 kbps video, video+sound up to 48,000 kbps, at 1920x1080 / 1280x720 / 720x576 / 720x480, files end in .m2ts. These limits are applied for you.")
+    } else if f.contains("avchd") || f.contains("mts (") {
+        Some("AVCHD spec: H.264 video up to 24,000 kbps at 1920x1080 or 1280x720, files end in .mts (camera cards) or .m2ts. This limit is applied for you.")
+    } else if f.contains("dvd") {
+        Some("DVD spec: MPEG-2 video, video+sound together up to 9,800 kbps. Video is capped here at 8,000 kbps for player/Encore safety (spec allows 9,800 for video alone; AC-3 sound is capped at 448 kbps, MP2 at 912), 720x480 (NTSC) or 720x576 (PAL), sound at 48 kHz. These limits are applied for you.")
+    } else {
+        None
+    }
+}
+
+fn format_ext(format: &str) -> &'static str {
+    let f = format.to_lowercase();
+    // Order matters: specific audio/disc names before the video fallthrough,
+    // and "blu-ray" before "dvd" checks that also appear in preset names.
+    if f.contains("atmos") {
+        if f.contains("mkv") {
+            "mkv"
+        } else {
+            "mp4"
+        }
+    } else if f.contains("mp3") {
+        "mp3"
+    } else if f.contains("flac") {
+        "flac"
+    } else if f.contains("aac") || f.contains("m4a") {
+        "m4a"
+    } else if f.contains("ogg") {
+        "ogg"
+    } else if f.contains("opus") {
+        "opus"
+    } else if f.contains("ac-3 audio") || f == "ac-3" {
+        "ac3"
+    } else if f.contains("dts audio") {
+        "dts"
+    } else if f.contains("wav") {
+        "wav"
+    } else if f.contains("aiff") {
+        "aif"
+    } else if f.contains("gif") {
+        "gif"
+    } else if f.contains("dpx") {
+        "dpx"
+    } else if f.contains("tiff") {
+        "tif"
+    } else if f.contains("jpeg") || f.contains("jpg") {
+        "jpg"
+    } else if f.contains("png") || f.contains("bitmap") || f.contains("targa") {
+        "png"
+    } else if f.contains("prores") {
+        "mov"
+    } else if f.contains("dnx") {
+        "mov"
+    } else if f.contains("webm") || f.contains("vp9") {
+        "webm"
+    } else if f.contains("mkv") {
+        "mkv"
+    } else if f.contains("av1") {
+        "mp4"
+    } else if f.contains("m2ts transport") {
+        "m2ts"
+    } else if f.contains("mts (") || f == "mts" {
+        // Camera AVCHD files keep their .mts ending (not .m2ts).
+        "mts"
+    } else if f.contains("blu-ray") || f.contains("avchd") {
+        "m2ts"
+    } else if f.contains("mpeg-2") || f.contains("dvd") {
+        "mpg"
+    } else if f.contains("flv") {
+        "flv"
+    } else if f.contains("f4v") {
+        "f4v"
+    } else {
+        "mp4"
+    }
+}
+
+/// Chop a label to `max` characters (with an ellipsis) for narrow columns.
+fn short_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else if max >= 2 {
+        let cut: String = text.chars().take(max - 1).collect();
+        format!("{}…", cut)
+    } else {
+        "…".to_string()
+    }
+}
+
+fn file_name(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn make_output(source: &str, format: &str) -> String {
+    let p = Path::new(source);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_string());
+    let ext = format_ext(format);
+    let name = format!("{}_1.{}", stem, ext);
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().to_string()
+        }
+        _ => name,
+    }
+}
+
+fn fmt_time(secs: f32) -> String {
+    let s = secs.max(0.0) as u32;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn parse_frame_size(s: &str) -> Option<(u32, u32)> {
+    let mut it = s.split('x');
+    let w: u32 = it.next()?.trim().parse().ok()?;
+    let h: u32 = it.next()?.trim().parse().ok()?;
+    Some((w, h))
+}
+
+fn default_preset_rows() -> Vec<PresetRow> {
+    let g = |name: &str, level: u8, expanded: bool| PresetRow {
+        name: name.into(),
+        format: String::new(),
+        frame_size: String::new(),
+        frame_rate: String::new(),
+        bitrate: String::new(),
+        level,
+        kind: RowKind::Group,
+        expanded,
+        user_owned: false,
+        quality: String::new(),
+        audio_codec: String::new(),
+        audio_channels: String::new(),
+        audio_bitrate_kbps: 0,
+        audio_sample_rate: 0,
+        split_mode: "Single file (no split)".into(),
+        split_disc: "DVD-9 (8.5 GB)".into(),
+        split_parts: 0,
+        authoring_export: "None".into(),
+    };
+    // Preset with an explicit quality mode and audio settings. `br` is the
+    // value shown in the Bitrate column (video bitrate, or the audio bitrate
+    // for audio-only rows where size is "-").
+    #[allow(clippy::too_many_arguments)]
+    let pf = |name: &str,
+              level: u8,
+              format: &str,
+              size: &str,
+              fps: &str,
+              br: &str,
+              quality: &str,
+              acodec: &str,
+              ach: &str,
+              abr: u32,
+              asr: u32| PresetRow {
+        name: name.into(),
+        format: format.into(),
+        frame_size: size.into(),
+        frame_rate: fps.into(),
+        bitrate: br.into(),
+        level,
+        kind: RowKind::Preset,
+        expanded: false,
+        user_owned: false,
+        quality: quality.into(),
+        audio_codec: acodec.into(),
+        audio_channels: ach.into(),
+        audio_bitrate_kbps: abr,
+        audio_sample_rate: asr,
+        split_mode: "Single file (no split)".into(),
+        split_disc: "DVD-9 (8.5 GB)".into(),
+        split_parts: 0,
+        authoring_export: "None".into(),
+    };
+    // Like `pf`, plus splitting/authoring choices for Encore/DiscCraft
+    // disc presets.
+    #[allow(clippy::too_many_arguments)]
+    let pfa = |name: &str,
+               level: u8,
+               format: &str,
+               size: &str,
+               fps: &str,
+               br: &str,
+               quality: &str,
+               acodec: &str,
+               ach: &str,
+               abr: u32,
+               asr: u32,
+               split_mode: &str,
+               split_disc: &str,
+               split_parts: u32,
+               authoring: &str| {
+        let mut row = pf(name, level, format, size, fps, br, quality, acodec, ach, abr, asr);
+        row.split_mode = split_mode.into();
+        row.split_disc = split_disc.into();
+        row.split_parts = split_parts;
+        row.authoring_export = authoring.into();
+        row
+    };
+    let p = |name: &str, level: u8, format: &str, size: &str, fps: &str, br: &str| {
+        let (ac, ach, abr, asr) = default_audio_for_format(format);
+        pf(name, level, format, size, fps, br, "Target Bitrate (1-Pass)", &ac, &ach, abr, asr)
+    };
+    let leaf = |name: &str, level: u8, format: &str| PresetRow {
+        name: name.into(),
+        format: format.into(),
+        frame_size: String::new(),
+        frame_rate: String::new(),
+        bitrate: String::new(),
+        level,
+        kind: RowKind::Leaf,
+        expanded: false,
+        user_owned: false,
+        quality: String::new(),
+        audio_codec: String::new(),
+        audio_channels: String::new(),
+        audio_bitrate_kbps: 0,
+        audio_sample_rate: 0,
+        split_mode: "Single file (no split)".into(),
+        split_disc: "DVD-9 (8.5 GB)".into(),
+        split_parts: 0,
+        authoring_export: "None".into(),
+    };
+    const VBR_HI: &str = "High Quality (VBR)";
+    const VBR_MAX: &str = "Highest Quality (VBR)";
+    const TGT: &str = "Target Bitrate (1-Pass)";
+    const TGT2: &str = "Target Bitrate (2-Pass)";
+    vec![
+        g("User Presets & Groups", 0, true),
+        g("System Presets", 0, true),
+        // ---- Audio Only (collapsed in the captured window) ----
+        g("Audio Only", 1, false),
+        pf("MP3 Audio 320 kbps", 2, "MP3 Audio", "-", "-", "320 kbps", VBR_HI, "MP3", "Stereo (2.0)", 320, 48000),
+        pf("MP3 Audio", 2, "MP3 Audio", "-", "-", "192 kbps", VBR_HI, "MP3", "Stereo (2.0)", 192, 44100),
+        pf("AAC Audio 320 kbps", 2, "AAC Audio", "-", "-", "320 kbps", VBR_HI, "AAC", "Stereo (2.0)", 320, 48000),
+        pf("AAC Audio", 2, "AAC Audio", "-", "-", "256 kbps", VBR_HI, "AAC", "Stereo (2.0)", 256, 48000),
+        pf("AAC 5.1 Surround 384 kbps", 2, "AAC Audio", "-", "-", "384 kbps", VBR_HI, "AAC", "5.1 Surround", 384, 48000),
+        pf("Opus 5.1 Surround 256 kbps", 2, "Opus Audio", "-", "-", "256 kbps", VBR_HI, "Opus", "5.1 Surround", 256, 48000),
+        pf("Ogg Vorbis 5.1 Surround", 2, "Ogg Vorbis Audio", "-", "-", "256 kbps", VBR_HI, "Ogg Vorbis", "5.1 Surround", 256, 48000),
+        pf("AC-3 5.1 Surround 640 kbps", 2, "AC-3 Audio", "-", "-", "640 kbps", VBR_HI, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000),
+        pf("DTS 5.1 Surround 1536 kbps", 2, "DTS Audio", "-", "-", "1536 kbps", VBR_HI, "DTS", "5.1 Surround", 1536, 48000),
+        pf("DTS-HD Master Audio 5.1 (Lossless)", 2, "DTS Audio", "-", "-", "Lossless", VBR_MAX, "DTS-HD Master Audio (copy from source)", "5.1 Surround", 0, 48000),
+        pf("TrueHD 7.1 Lossless", 2, "AAC Audio", "-", "-", "Lossless", VBR_MAX, "TrueHD Lossless (copy from source)", "7.1 Surround", 0, 48000),
+        pf("FLAC Lossless Stereo 48 kHz", 2, "FLAC Audio (Lossless)", "-", "-", "Lossless", VBR_MAX, "FLAC Lossless", "Stereo (2.0)", 0, 48000),
+        pf("FLAC Lossless 5.1 Surround 96 kHz", 2, "FLAC Audio (Lossless)", "-", "-", "Lossless", VBR_MAX, "FLAC Lossless", "5.1 Surround", 0, 96000),
+        pf("WAV 24-bit Stereo 96 kHz", 2, "WAV Audio", "-", "-", "4608 kbps", VBR_MAX, "WAV PCM 24-bit", "Stereo (2.0)", 0, 96000),
+        pf("WAV 24-bit 5.1 Surround 48 kHz", 2, "WAV Audio", "-", "-", "6912 kbps", VBR_MAX, "WAV PCM 24-bit", "5.1 Surround", 0, 48000),
+        pf("LPCM 7.1 Surround 24-bit 96 kHz", 2, "WAV Audio", "-", "-", "18432 kbps", VBR_MAX, "LPCM Lossless (Blu-ray)", "7.1 Surround", 0, 96000),
+        pf("WAV Audio", 2, "WAV Audio", "-", "-", "1536 kbps", VBR_HI, "WAV PCM 16-bit", "Stereo (2.0)", 0, 48000),
+        pf("AIFF 24-bit Stereo", 2, "AIFF Audio", "-", "-", "2304 kbps", VBR_MAX, "AIFF PCM", "Stereo (2.0)", 0, 48000),
+        // ---- Dolby Atmos: height-object sound. Shown open so the new
+        // choices are visible straight away. ----
+        g("Dolby Atmos", 1, true),
+        pf("Dolby Atmos Streaming MP4 (5.1.4)", 2, "Atmos MP4 (E-AC-3 JOC)", "1920x1080", "25 fps", "12000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 5.1.4", 768, 48000),
+        pf("Dolby Atmos Streaming MP4 (7.1.4)", 2, "Atmos MP4 (E-AC-3 JOC)", "3840x2160", "23.976 fps", "20000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 7.1.4", 768, 48000),
+        pf("Dolby Atmos Music MP4", 2, "Atmos MP4 (E-AC-3 JOC)", "1920x1080", "25 fps", "12000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 5.1.4", 768, 48000),
+        pf("Dolby Atmos MKV TrueHD (7.1.4)", 2, "Atmos MKV (TrueHD)", "1920x1080", "23.976 fps", "25000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 7.1.4", 0, 48000),
+        pf("Dolby Atmos MKV TrueHD (9.1.6)", 2, "Atmos MKV (TrueHD)", "3840x2160", "23.976 fps", "45000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 9.1.6", 0, 48000),
+        pf("Blu-ray UHD Dolby Atmos TrueHD", 2, "Blu-ray UHD 4K", "3840x2160", "23.976 fps", "60000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 7.1.4", 0, 48000),
+        g("Broadcast", 1, false),
+        pf("H.264 Broadcast HD 1080p", 2, "H.264", "1920x1080", "25 fps", "20000 kbps", TGT, "AAC", "Stereo (2.0)", 256, 48000),
+        pf("H.264 Broadcast HD 1080i", 2, "H.264", "1920x1080", "25 fps", "20000 kbps", TGT2, "AAC", "5.1 Surround", 384, 48000),
+        p("H.264 Broadcast SD", 2, "H.264", "720x576", "25 fps", "8000 kbps"),
+        p("MPEG-2 Broadcast", 2, "MPEG-2 Broadcast", "720x576", "25 fps", "12000 kbps"),
+        pf("Apple ProRes HQ Broadcast", 2, "Apple ProRes", "1920x1080", "25 fps", "-", VBR_HI, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
+        g("Camera", 1, false),
+        p("AVCHD 1080p", 2, "AVCHD", "1920x1080", "25 fps", "16000 kbps"),
+        p("DV NTSC", 2, "MPEG-2 DVD", "720x480", "29.97 fps", "8000 kbps"),
+        pf("Apple ProRes 422 HQ", 2, "Apple ProRes", "1920x1080", "25 fps", "-", VBR_HI, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
+        pf("DNxHR HQ", 2, "DNxHR (MOV)", "1920x1080", "25 fps", "-", VBR_HI, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
+        pf("H.265 Camera 4K", 2, "H.265 (HEVC)", "3840x2160", "25 fps", "45000 kbps", TGT, "AAC", "Stereo (2.0)", 320, 48000),
+        // ---- MTS / AVCHD camera files (.mts) and transport streams ----
+        g("MTS & AVCHD", 1, false),
+        pf("MTS AVCHD 1080p50 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "50 fps", "24000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("MTS AVCHD 1080i60 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "29.97 fps", "24000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("MTS AVCHD 720p (AC-3 stereo)", 2, "MTS (AVCHD)", "1280x720", "50 fps", "16000 kbps", TGT, "AC-3 (Dolby Digital)", "Stereo (2.0)", 256, 48000),
+        pf("M2TS Transport Stream 1080p", 2, "M2TS Transport Stream", "1920x1080", "23.976 fps", "40000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000),
+        pf("Remux MTS to MKV (stream copy)", 2, "MKV (Matroska)", "1920x1080", "25 fps", "-", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000),
+        pf("Remux MTS to MP4 (stream copy)", 2, "H.264", "1920x1080", "25 fps", "-", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000),
+        g("Devices", 1, false),
+        p("Apple iPhone 1080p", 2, "H.264", "1920x1080", "25 fps", "10000 kbps"),
+        pf("Apple iPhone 4K HEVC", 2, "H.265 (HEVC)", "3840x2160", "25 fps", "22000 kbps", TGT, "AAC", "Stereo (2.0)", 256, 48000),
+        p("Android Phone 720p", 2, "H.264", "1280x720", "25 fps", "6000 kbps"),
+        pf("H.265 Phone 1080p", 2, "H.265 (HEVC)", "1920x1080", "25 fps", "8000 kbps", TGT, "AAC", "Stereo (2.0)", 256, 48000),
+        // ---- DVD & Blu-ray: visible rows stay "Blu-ray" / "DVD" like the
+        // captured window; the quality tiers live inside those groups. ----
+        g("DVD & Blu-ray", 1, true),
+        g("Blu-ray", 2, false),
+        pf("Blu-ray 1080p Highest Quality", 3, "Blu-ray", "1920x1080", "23.976 fps", "40000 kbps", TGT2, "LPCM Lossless (Blu-ray)", "5.1 Surround", 0, 48000),
+        pf("Blu-ray 1080p High Quality", 3, "Blu-ray", "1920x1080", "25 fps", "25000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000),
+        pf("Blu-ray 1080p DTS-HD Master Audio", 3, "Blu-ray", "1920x1080", "23.976 fps", "35000 kbps", TGT2, "DTS-HD Master Audio (copy from source)", "5.1 Surround", 0, 48000),
+        pf("Blu-ray 1080p TrueHD 7.1 Lossless", 3, "Blu-ray", "1920x1080", "23.976 fps", "35000 kbps", TGT2, "TrueHD Lossless (copy from source)", "7.1 Surround", 0, 48000),
+        pf("Blu-ray 1080p Match Source", 3, "Blu-ray", "1920x1080", "var. fps", "-", "Match Source", "LPCM Lossless (Blu-ray)", "Stereo (2.0)", 0, 48000),
+        pf("Blu-ray 720p High Quality", 3, "Blu-ray", "1280x720", "25 fps", "18000 kbps", TGT, "DTS", "5.1 Surround", 1536, 48000),
+        pf("Blu-ray 720p Medium Quality", 3, "Blu-ray", "1280x720", "25 fps", "12000 kbps", VBR_HI, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("Blu-ray UHD 4K Highest Quality", 3, "Blu-ray UHD 4K", "3840x2160", "23.976 fps", "80000 kbps", TGT2, "TrueHD Lossless (copy from source)", "5.1 Surround", 0, 48000),
+        pf("Blu-ray UHD 4K High Quality", 3, "Blu-ray UHD 4K", "3840x2160", "25 fps", "60000 kbps", TGT, "DTS-HD Master Audio (copy from source)", "7.1 Surround", 0, 48000),
+        pf("Blu-ray UHD 4K with AC-3 5.1", 3, "Blu-ray UHD 4K", "3840x2160", "23.976 fps", "60000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000),
+        g("DVD", 2, false),
+        pf("DVD NTSC Highest Quality", 3, "MPEG-2 DVD", "720x480", "29.97 fps", "8000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000),
+        pf("DVD NTSC High Quality", 3, "MPEG-2 DVD", "720x480", "29.97 fps", "7000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("DVD NTSC with LPCM Stereo", 3, "MPEG-2 DVD", "720x480", "29.97 fps", "6500 kbps", TGT2, "WAV PCM 16-bit", "Stereo (2.0)", 0, 48000),
+        pf("DVD PAL Highest Quality", 3, "MPEG-2 DVD", "720x576", "25 fps", "8000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000),
+        pf("DVD PAL High Quality", 3, "MPEG-2 DVD", "720x576", "25 fps", "7000 kbps", TGT, "AC-3 (Dolby Digital)", "Stereo (2.0)", 224, 48000),
+        pf("DVD PAL with MP2 Audio", 3, "MPEG-2 DVD", "720x576", "25 fps", "7000 kbps", TGT, "MPEG Audio (MP2)", "Stereo (2.0)", 224, 48000),
+        pf("DVD 16:9 Widescreen NTSC", 3, "MPEG-2 DVD", "720x480", "29.97 fps", "8000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000),
+        pf("DVD 16:9 Widescreen PAL", 3, "MPEG-2 DVD", "720x576", "25 fps", "8000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000),
+        pf("DVD Medium Quality (more fits on a disc)", 3, "MPEG-2 DVD", "720x576", "25 fps", "5000 kbps", TGT, "AC-3 (Dolby Digital)", "Stereo (2.0)", 192, 48000),
+        // ---- Authoring exports: separate video+audio (+ notes sheet)
+        // for Adobe Encore / DiscCraft, split to fit one disc per part.
+        pfa("DVD NTSC for Adobe Encore", 3, "MPEG-2 DVD", "720x480", "29.97 fps", "7000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000, "Single file (no split)", "DVD-9 (8.5 GB)", 0, "Adobe Encore"),
+        pfa("DVD PAL for Adobe Encore", 3, "MPEG-2 DVD", "720x576", "25 fps", "7000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000, "Single file (no split)", "DVD-9 (8.5 GB)", 0, "Adobe Encore"),
+        pfa("Blu-ray 1080p for Adobe Encore", 3, "Blu-ray", "1920x1080", "23.976 fps", "25000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000, "Single file (no split)", "BD-50 (50 GB)", 0, "Adobe Encore"),
+        pfa("DVD PAL for DiscCraft (split to fit DVD-9)", 3, "MPEG-2 DVD", "720x576", "25 fps", "7000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000, "Split to fit disc size", "DVD-9 (8.5 GB)", 0, "DiscCraft"),
+        pfa("Blu-ray 1080p for DiscCraft (split to fit BD-50)", 3, "Blu-ray", "1920x1080", "23.976 fps", "25000 kbps", TGT2, "LPCM Lossless (Blu-ray)", "5.1 Surround", 0, 48000, "Split to fit disc size", "BD-50 (50 GB)", 0, "DiscCraft"),
+        pfa("UHD Blu-ray for DiscCraft (split to fit BD-100)", 3, "Blu-ray UHD 4K", "3840x2160", "23.976 fps", "60000 kbps", TGT2, "TrueHD Lossless (copy from source)", "5.1 Surround", 0, 48000, "Split to fit disc size", "UHD BD-100 (100 GB)", 0, "DiscCraft"),
+        g("Image Sequence", 1, true),
+        leaf("Bitmap", 2, "PNG Sequence"),
+        leaf("DPX", 2, "DPX Sequence"),
+        leaf("GIF", 2, "GIF"),
+        leaf("JPEG", 2, "JPEG Sequence"),
+        leaf("PNG", 2, "PNG Sequence"),
+        leaf("Targa", 2, "PNG Sequence"),
+        leaf("TIFF", 2, "TIFF Sequence"),
+        g("Other", 1, false),
+        p("MPEG-4", 2, "MPEG-4", "1024x768", "25 fps", "4000 kbps"),
+        pf("H.265 (HEVC) in MKV Highest Quality", 2, "H.265 (HEVC) in MKV", "1920x1080", "25 fps", "-", VBR_MAX, "FLAC Lossless", "5.1 Surround", 0, 48000),
+        pf("H.265 (HEVC) in MKV with DTS Audio", 2, "H.265 (HEVC) in MKV", "1920x1080", "25 fps", "16000 kbps", TGT, "DTS", "5.1 Surround", 1536, 48000),
+        pf("AV1 High Quality", 2, "AV1", "1920x1080", "25 fps", "-", VBR_HI, "Opus", "Stereo (2.0)", 192, 48000),
+        pf("AV1 4K Highest Quality", 2, "AV1", "3840x2160", "25 fps", "-", VBR_MAX, "Opus", "5.1 Surround", 256, 48000),
+        pf("WebM VP9 High Quality", 2, "WebM (VP9)", "1920x1080", "25 fps", "-", VBR_HI, "Ogg Vorbis", "Stereo (2.0)", 192, 48000),
+        pf("WebM VP9 4K Highest Quality", 2, "WebM (VP9)", "3840x2160", "25 fps", "-", VBR_MAX, "Opus", "5.1 Surround", 256, 48000),
+        pf("Apple ProRes Master", 2, "Apple ProRes", "1920x1080", "25 fps", "-", VBR_MAX, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
+        pf("DNxHR Master", 2, "DNxHR (MOV)", "1920x1080", "25 fps", "-", VBR_MAX, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
+        g("Web Video", 1, true),
+        leaf("DG Fast Channel", 2, "H.264"),
+        g("Flash", 1, true),
+        p("Match Source Attributes (High Quality)", 2, "F4V", "1024x768", "var. fps", "3000 kbps"),
+        p("Match Source Attributes (High Quality)", 2, "FLV", "1024x768", "var. fps", "-"),
+        p("Match Source Attributes (Medium Quality)", 2, "F4V", "1024x768", "var. fps", "1500 kbps"),
+    ]
+}
+
+// ---------- app ----------
+struct App {
+    frame_count: u32,
+    screenshot_path: Option<PathBuf>,
+    shot_requested: bool,
+    /// Start-up splash (the cat turning into the dog): seconds shown so far,
+    /// and whether it is over (always true when taking a screenshot).
+    splash_time: f32,
+    splash_done: bool,
+    /// The person's attached picture, loaded once and shown in About.
+    logo_texture: Option<egui::TextureHandle>,
+    /// The picture shown on the start-up splash (loaded once).
+    splash_texture: Option<egui::TextureHandle>,
+
+    jobs: Vec<Job>,
+    selected_job: Option<usize>,
+    auto_encode: bool,
+
+    // encoding state
+    current: Option<usize>,
+    progress: f32,
+    elapsed: f32,
+    paused: bool,
+    simulated: bool,
+    rx: Option<mpsc::Receiver<EncodeMsg>>,
+    pending_finish: Option<bool>,
+    ffmpeg_available: bool,
+    /// Full path (or PATH name) of the ffmpeg/ffprobe found at startup,
+    /// so real conversion works even when ffmpeg is not on PATH (for
+    /// example a WinGet install in the user's local Packages folder).
+    ffmpeg_path: Option<String>,
+    ffprobe_path: Option<String>,
+
+    preset_rows: Vec<PresetRow>,
+    selected_preset: Option<usize>,
+    preset_search: String,
+
+    watch_folders: Vec<WatchFolder>,
+    selected_watch: Option<usize>,
+
+    // path mapping rules + the "add a rule" boxes
+    path_mappings: Vec<PathMapping>,
+    path_from_input: String,
+    path_to_input: String,
+    path_scope_input: String,
+    path_error: String,
+
+    show_queue: bool,
+    show_encoding: bool,
+    show_presets: bool,
+    show_watch: bool,
+    show_path_mapping: bool,
+    focused_panel: u8, // 0 queue, 1 encoding, 2 presets, 3 watch, 4 path mapping
+
+    // dialogs
+    add_source_open: bool,
+    dlg_source: String,
+    dlg_format: String,
+    dlg_output: String,
+    dlg_error: String,
+
+    settings_job: Option<usize>,
+    set_format: String,
+    set_preset: String,
+    set_output: String,
+    set_width: u32,
+    set_height: u32,
+    set_fps: String,
+    set_bitrate: u32,
+    set_video: bool,
+    set_audio: bool,
+    set_quality: String,
+    set_audio_codec: String,
+    set_audio_channels: String,
+    set_audio_bitrate: u32,
+    set_audio_rate: u32,
+    set_split_mode: String,
+    set_split_disc: String,
+    set_split_parts: u32,
+    set_authoring: String,
+
+    add_folder_open: bool,
+    wf_path: String,
+    wf_format: String,
+    wf_preset: String,
+    wf_output: String,
+    wf_error: String,
+
+    about_open: bool,
+
+    // file search (find files on the computer to encode)
+    search_open: bool,
+    search_folder: String,
+    search_text: String,
+    search_kind: usize,
+    search_recursive: bool,
+    search_hide_queued: bool,
+    search_format: String,
+    search_results: Vec<FoundFile>,
+    search_selected: HashSet<String>,
+    search_searching: bool,
+    search_truncated: bool,
+    search_error: String,
+    search_has_searched: bool,
+    search_rx: Option<mpsc::Receiver<SearchMsg>>,
+    search_cancel: Option<Arc<AtomicBool>>,
+    queue_filter: String,
+
+    // traditional open-folder browser (click folders/files to navigate and pick)
+    browse_open: bool,
+    browse_mode: u8, // 0 = add files to queue, 1 = fill Add Source, 2 = choose watch folder, 3 = choose search folder
+    browse_current: String, // empty = "This PC" drives view
+    browse_folders: Vec<PathBuf>,
+    browse_files: Vec<FoundFile>,
+    browse_selected: HashSet<String>,
+    browse_selected_folder: String,
+    browse_kind: usize,
+    browse_filter: String,
+    browse_format: String,
+    browse_error: String,
+    browse_back: Vec<String>,
+    browse_forward: Vec<String>,
+
+    // splitter / muxer (stream-copy tools for existing files)
+    splitter_open: bool,
+    sp_mode: String, // "split" | "join" | "combine" | "demux"
+    sp_source: String,
+    sp_audio: String,
+    sp_subtitle: String,
+    sp_output: String,
+    sp_split_by: String, // "time" | "parts" | "size"
+    sp_minutes: u32,
+    sp_seconds: u32,
+    sp_parts: u32,
+    sp_size_mb: u32,
+    sp_join_files: Vec<String>,
+    sp_join_input: String,
+    sp_status: String,
+    sp_progress: f32,
+    sp_running: bool,
+    sp_outputs: Vec<String>,
+    sp_streams: Vec<MediaStream>,
+    sp_streams_source: String,
+    sp_demux_dir: String,
+    // tsMuxer-style mux input list
+    sp_mux_inputs: Vec<MuxInput>,
+    sp_mux_input: String,
+    sp_mux_split: String, // "none" | "time" | "parts" | "size"
+    sp_chapters: String,
+    sp_rx: Option<mpsc::Receiver<SplitMsg>>,
+}
+
+impl App {
+    fn new(screenshot_path: Option<PathBuf>, test_browse: bool, test_settings: bool, test_presets: bool, test_atmos: bool, test_disc: bool, test_splitter: bool, test_demux: bool, test_about: bool) -> Self {
+        let ffmpeg_path = find_tool("ffmpeg");
+        let ffmpeg_available = ffmpeg_path.is_some();
+        let ffprobe_path = find_tool("ffprobe");
+
+        // The splash is a treat for the person opening the program; the
+        // automatic picture check wants the main window, so it is skipped
+        // whenever --screenshot is used. MEDIA_ENCODER_SHOW_SPLASH=1 keeps
+        // it for a dev screenshot of the animation itself.
+        let force_splash = std::env::var("MEDIA_ENCODER_SHOW_SPLASH")
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let splash_done = screenshot_path.is_some() && !force_splash;
+        let sample_source = r"D:\Videos\Episode 1.mp4".to_string();
+        let job = Job {
+            output: make_output(&sample_source, "H.264 (Legacy)"),
+            source: sample_source,
+            format: "H.264 (Legacy)".into(),
+            preset: "Custom".into(),
+            status: "Ready".into(),
+            width: 1920,
+            height: 1080,
+            fps: "25 fps".into(),
+            bitrate_kbps: 8000,
+            export_video: true,
+            export_audio: true,
+            quality: "Target Bitrate (1-Pass)".into(),
+            audio_codec: "AAC".into(),
+            audio_channels: "Stereo (2.0)".into(),
+            audio_bitrate_kbps: 256,
+            audio_sample_rate: 48000,
+            split_mode: "Single file (no split)".into(),
+            split_disc: "DVD-9 (8.5 GB)".into(),
+            split_parts: 2,
+            split_seconds: 0.0,
+            authoring_export: "None".into(),
+        };
+        let mut app = Self {
+            frame_count: 0,
+            screenshot_path,
+            shot_requested: false,
+            splash_time: 0.0,
+            splash_done,
+            logo_texture: None,
+            splash_texture: None,
+            jobs: vec![job],
+            selected_job: None,
+            auto_encode: true,
+            current: None,
+            progress: 0.0,
+            elapsed: 0.0,
+            paused: false,
+            simulated: true,
+            rx: None,
+            pending_finish: None,
+            ffmpeg_available,
+            ffmpeg_path,
+            ffprobe_path,
+            preset_rows: default_preset_rows(),
+            selected_preset: None,
+            preset_search: String::new(),
+            watch_folders: Vec::new(),
+            selected_watch: None,
+            // One example rule (the folder in the captured output path),
+            // so the panel shows what a rule looks like straight away.
+            path_mappings: vec![PathMapping {
+                from: r"D:\bbctomb".into(),
+                to: r"D:\Videos".into(),
+                scope: "Source and output".into(),
+                enabled: true,
+            }],
+            path_from_input: String::new(),
+            path_to_input: String::new(),
+            path_scope_input: "Source and output".into(),
+            path_error: String::new(),
+            show_queue: true,
+            show_encoding: true,
+            show_presets: true,
+            show_watch: true,
+            show_path_mapping: true,
+            focused_panel: 0,
+            add_source_open: false,
+            dlg_source: String::new(),
+            dlg_format: "H.264 (Legacy)".into(),
+            dlg_output: String::new(),
+            dlg_error: String::new(),
+            settings_job: None,
+            set_format: "H.264".into(),
+            set_preset: String::new(),
+            set_output: String::new(),
+            set_width: 1920,
+            set_height: 1080,
+            set_fps: "25 fps".into(),
+            set_bitrate: 8000,
+            set_video: true,
+            set_audio: true,
+            set_quality: "Target Bitrate (1-Pass)".into(),
+            set_audio_codec: "AAC".into(),
+            set_audio_channels: "Stereo (2.0)".into(),
+            set_audio_bitrate: 256,
+            set_audio_rate: 48000,
+            set_split_mode: "Single file (no split)".into(),
+            set_split_disc: "DVD-9 (8.5 GB)".into(),
+            set_split_parts: 2,
+            set_authoring: "None".into(),
+            add_folder_open: false,
+            wf_path: String::new(),
+            wf_format: "H.264 (Legacy)".into(),
+            wf_preset: "Custom".into(),
+            wf_output: String::new(),
+            wf_error: String::new(),
+            about_open: false,
+            search_open: false,
+            search_folder: default_search_folder(),
+            search_text: String::new(),
+            search_kind: 0,
+            search_recursive: true,
+            search_hide_queued: false,
+            search_format: "H.264 (Legacy)".into(),
+            search_results: Vec::new(),
+            search_selected: HashSet::new(),
+            search_searching: false,
+            search_truncated: false,
+            search_error: String::new(),
+            search_has_searched: false,
+            search_rx: None,
+            search_cancel: None,
+            queue_filter: String::new(),
+            browse_open: false,
+            browse_mode: 0,
+            browse_current: String::new(),
+            browse_folders: Vec::new(),
+            browse_files: Vec::new(),
+            browse_selected: HashSet::new(),
+            browse_selected_folder: String::new(),
+            browse_kind: 0,
+            browse_filter: String::new(),
+            browse_format: "H.264 (Legacy)".into(),
+            browse_error: String::new(),
+            browse_back: Vec::new(),
+            browse_forward: Vec::new(),
+            splitter_open: false,
+            sp_mode: "mux".into(),
+            sp_source: String::new(),
+            sp_audio: String::new(),
+            sp_subtitle: String::new(),
+            sp_output: String::new(),
+            sp_split_by: "time".into(),
+            sp_minutes: 10,
+            sp_seconds: 0,
+            sp_parts: 2,
+            sp_size_mb: 700,
+            sp_join_files: Vec::new(),
+            sp_join_input: String::new(),
+            sp_status: String::new(),
+            sp_progress: 0.0,
+            sp_running: false,
+            sp_outputs: Vec::new(),
+            sp_streams: Vec::new(),
+            sp_streams_source: String::new(),
+            sp_demux_dir: String::new(),
+            sp_mux_inputs: Vec::new(),
+            sp_mux_input: String::new(),
+            sp_mux_split: "none".into(),
+            sp_chapters: String::new(),
+            sp_rx: None,
+        };
+        if test_browse {
+            app.browse_mode = 0;
+            app.browse_current = std::env::var("MEDIA_ENCODER_BROWSE_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(default_search_folder);
+            app.browse_open = true;
+            app.refresh_browse_listing();
+        }
+        if test_settings && !app.jobs.is_empty() {
+            app.open_settings_for(0);
+        }
+        if test_atmos && !app.jobs.is_empty() {
+            app.open_settings_for(0);
+            app.set_format = "Atmos MP4 (E-AC-3 JOC)".into();
+            app.set_audio_codec = "Dolby Atmos (E-AC-3 JOC)".into();
+            app.set_audio_channels = "Atmos 5.1.4".into();
+            app.set_audio_bitrate = 768;
+            app.set_audio_rate = 48000;
+            app.set_audio = true;
+        }
+        if test_disc && !app.jobs.is_empty() {
+            app.open_settings_for(0);
+            app.set_format = "MPEG-2 DVD".into();
+            app.set_preset = "DVD PAL for DiscCraft (split to fit DVD-9)".into();
+            app.set_output = r"D:\Videos\Episode 1_1.mpg".into();
+            app.set_width = 720;
+            app.set_height = 576;
+            app.set_fps = "25 fps".into();
+            app.set_bitrate = 7000;
+            app.set_quality = "Target Bitrate (2-Pass)".into();
+            app.set_audio_codec = "AC-3 (Dolby Digital)".into();
+            app.set_audio_channels = "5.1 Surround".into();
+            app.set_audio_bitrate = 448;
+            app.set_audio_rate = 48000;
+            app.set_video = true;
+            app.set_audio = true;
+            app.set_split_mode = "Split to fit disc size".into();
+            app.set_split_disc = "DVD-9 (8.5 GB)".into();
+            app.set_authoring = "DiscCraft".into();
+        }
+        if test_splitter {
+            app.splitter_open = true;
+            app.sp_mode = "split".into();
+            app.sp_source = r"D:\Videos\Holiday.mts".into();
+            app.sp_output = r"D:\Videos\Holiday.mts".into();
+            app.sp_split_by = "time".into();
+            app.sp_minutes = 10;
+            app.sp_seconds = 0;
+            // Dev-only: pick which file-tool pane a screenshot shows.
+            if let Ok(m) = std::env::var("MEDIA_ENCODER_SPLITTER_MODE") {
+                if ["split", "join", "combine", "demux", "mux"].contains(&m.as_str()) {
+                    app.sp_mode = m;
+                }
+            }
+            if app.sp_mode == "mux" {
+                app.sp_mux_inputs = vec![
+                    MuxInput {
+                        path: r"D:\Videos\Film_video.m2ts".into(),
+                        streams: vec![
+                            MediaStream {
+                                index: 0,
+                                kind: "video".into(),
+                                codec: "h264".into(),
+                                width: 1920,
+                                height: 1080,
+                                channels: 0,
+                                language: String::new(),
+                                selected: true,
+                                delay_ms: 0,
+                            },
+                            MediaStream {
+                                index: 1,
+                                kind: "audio".into(),
+                                codec: "ac3".into(),
+                                width: 0,
+                                height: 0,
+                                channels: 6,
+                                language: "eng".into(),
+                                selected: true,
+                                delay_ms: 0,
+                            },
+                        ],
+                        duration_secs: 5400.0,
+                        size_bytes: 4_200_000_000,
+                        error: String::new(),
+                    },
+                    MuxInput {
+                        path: r"D:\Videos\Film_subtitle.sup".into(),
+                        streams: vec![MediaStream {
+                            index: 0,
+                            kind: "subtitle".into(),
+                            codec: "hdmv_pgs_subtitle".into(),
+                            width: 0,
+                            height: 0,
+                            channels: 0,
+                            language: "eng".into(),
+                            selected: true,
+                            delay_ms: 250,
+                        }],
+                        duration_secs: 5400.0,
+                        size_bytes: 12_000_000,
+                        error: String::new(),
+                    },
+                ];
+                app.sp_output = r"D:\Videos\Film_muxed.m2ts".into();
+            }
+        }
+        if test_demux {
+            app.splitter_open = true;
+            app.sp_mode = "demux".into();
+            app.sp_source = r"D:\Videos\Holiday.mts".into();
+            app.sp_demux_dir = r"D:\Videos".into();
+            app.sp_streams = vec![
+                MediaStream {
+                    index: 0,
+                    kind: "video".into(),
+                    codec: "h264".into(),
+                    width: 1920,
+                    height: 1080,
+                    channels: 0,
+                    language: String::new(),
+                    selected: true,
+                    delay_ms: 0,
+                },
+                MediaStream {
+                    index: 1,
+                    kind: "audio".into(),
+                    codec: "ac3".into(),
+                    width: 0,
+                    height: 0,
+                    channels: 6,
+                    language: "eng".into(),
+                    selected: true,
+                    delay_ms: 0,
+                },
+                MediaStream {
+                    index: 2,
+                    kind: "subtitle".into(),
+                    codec: "hdmv_pgs_subtitle".into(),
+                    width: 0,
+                    height: 0,
+                    channels: 0,
+                    language: "eng".into(),
+                    selected: false,
+                    delay_ms: 0,
+                },
+            ];
+            app.sp_streams_source = app.sp_source.clone();
+        }
+        if test_presets {
+            for row in app.preset_rows.iter_mut() {
+                if row.name == "Blu-ray" || row.name == "DVD" {
+                    row.expanded = true;
+                }
+            }
+        }
+        if test_about {
+            app.about_open = true;
+        }
+        app
+    }
+
+    fn is_encoding(&self) -> bool {
+        self.current.is_some()
+    }
+
+    fn map_source_path(&self, path: &str) -> String {
+        map_path_with_rules(path, &self.path_mappings, false)
+    }
+
+    fn map_output_path(&self, path: &str) -> String {
+        map_path_with_rules(path, &self.path_mappings, true)
+    }
+
+    fn add_job(&mut self, source: String, format: String, preset: String) {
+        // Path mapping relinks moved sources and redirects outputs as
+        // the job enters the queue.
+        let source = self.map_source_path(&source);
+        let output = self.map_output_path(&make_output(&source, &format));
+        let (audio_codec, audio_channels, audio_bitrate_kbps, audio_sample_rate) =
+            default_audio_for_format(&format);
+        let (width, height, bitrate_kbps) = if format.to_lowercase().contains("uhd") {
+            (3840, 2160, 60000)
+        } else if format.to_lowercase().contains("blu-ray") || format.to_lowercase().contains("m2ts") {
+            (1920, 1080, 25000)
+        } else if format.to_lowercase().contains("mts (") || format.to_lowercase().contains("avchd") {
+            (1920, 1080, 24000)
+        } else if format.to_lowercase().contains("dvd") {
+            (720, 576, 7000)
+        } else {
+            (1920, 1080, 8000)
+        };
+        let video_export = !is_audio_only_format(&format);
+        let split_disc_default = if format.to_lowercase().contains("uhd") {
+            "UHD BD-100 (100 GB)".to_string()
+        } else if format.to_lowercase().contains("blu-ray") {
+            "BD-50 (50 GB)".to_string()
+        } else {
+            "DVD-9 (8.5 GB)".to_string()
+        };
+        self.jobs.push(Job {
+            source,
+            format,
+            preset,
+            output,
+            status: "Ready".into(),
+            width,
+            height,
+            fps: "25 fps".into(),
+            bitrate_kbps,
+            export_video: video_export,
+            export_audio: true,
+            quality: "Target Bitrate (1-Pass)".into(),
+            audio_codec,
+            audio_channels,
+            audio_bitrate_kbps,
+            audio_sample_rate,
+            split_mode: "Single file (no split)".into(),
+            split_disc: split_disc_default,
+            split_parts: 2,
+            split_seconds: 0.0,
+            authoring_export: "None".into(),
+        });
+        self.selected_job = Some(self.jobs.len() - 1);
+    }
+
+    fn add_job_from_path(&mut self, path: &Path) {
+        let s = path.to_string_lossy().to_string();
+        // Camera transport-stream files queue up as MTS/M2TS jobs, so
+        // the default output keeps their container and ending.
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let format = if ext == "mts" {
+            "MTS (AVCHD)"
+        } else if ext == "m2ts" || ext == "ts" {
+            "M2TS Transport Stream"
+        } else {
+            "H.264 (Legacy)"
+        };
+        self.add_job(s, format.into(), "Custom".into());
+    }
+
+    fn remove_selected_job(&mut self) {
+        if let Some(idx) = self.selected_job {
+            if Some(idx) == self.current {
+                self.stop_encoding();
+            }
+            if idx < self.jobs.len() {
+                let removed_job = self.jobs.remove(idx);
+                let _ = removed_job;
+                if self.jobs.is_empty() {
+                    self.selected_job = None;
+                } else {
+                    self.selected_job = Some(idx.min(self.jobs.len() - 1));
+                }
+                if let Some(c) = self.current {
+                    if c > idx {
+                        self.current = Some(c - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn duplicate_selected_job(&mut self) {
+        if let Some(idx) = self.selected_job {
+            if let Some(job) = self.jobs.get(idx).cloned() {
+                let mut copy = job;
+                copy.status = "Ready".into();
+                copy.output = self.unique_output(&copy.output);
+                self.jobs.push(copy);
+                self.selected_job = Some(self.jobs.len() - 1);
+            }
+        }
+    }
+
+    fn unique_output(&self, output: &str) -> String {
+        let p = Path::new(output);
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = p
+            .extension()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "mp4".into());
+        let name = format!("{}_copy.{}", stem, ext);
+        match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                parent.join(name).to_string_lossy().to_string()
+            }
+            _ => name,
+        }
+    }
+
+    fn start_queue(&mut self) {
+        if self.current.is_none() {
+            self.start_next();
+        }
+    }
+
+    fn start_next(&mut self) {
+        let next = self
+            .jobs
+            .iter()
+            .position(|j| j.status == "Ready");
+        let Some(idx) = next else {
+            self.current = None;
+            self.rx = None;
+            return;
+        };
+        self.jobs[idx].status = "Encoding".into();
+        self.current = Some(idx);
+        self.progress = 0.0;
+        self.elapsed = 0.0;
+        self.paused = false;
+        self.pending_finish = None;
+
+        // Re-apply path mapping (rules may have changed since the job was
+        // queued): swap the source only when the mapped file exists or the
+        // original is missing, and always send the output to its mapped home.
+        {
+            let cur_source = self.jobs[idx].source.clone();
+            let cur_output = self.jobs[idx].output.clone();
+            let mapped_source = self.map_source_path(&cur_source);
+            let mapped_output = self.map_output_path(&cur_output);
+            if mapped_source != cur_source
+                && (Path::new(&mapped_source).exists() || !Path::new(&cur_source).exists())
+            {
+                self.jobs[idx].source = mapped_source;
+            }
+            self.jobs[idx].output = mapped_output;
+        }
+
+        let job = &self.jobs[idx];
+        let src = job.source.clone();
+        let job_snapshot = job.clone();
+        if self.ffmpeg_available && Path::new(&src).is_file() {
+            self.simulated = false;
+            let (tx, rx) = mpsc::channel();
+            let ffmpeg_exe = self.ffmpeg_path.clone().unwrap_or_else(|| "ffmpeg".into());
+            let ffprobe_exe = self.ffprobe_path.clone().unwrap_or_default();
+            std::thread::spawn(move || {
+                run_ffmpeg_encode(job_snapshot, tx, &ffmpeg_exe, &ffprobe_exe);
+            });
+            self.rx = Some(rx);
+        } else {
+            self.simulated = true;
+            self.rx = None;
+        }
+    }
+
+    fn finish_current(&mut self, success: bool) {
+        let ffprobe_exe = self.ffprobe_path.clone();
+        if let Some(idx) = self.current.take() {
+            if let Some(job) = self.jobs.get_mut(idx) {
+                job.status = if success { "Done".into() } else { "Failed".into() };
+                if success && self.simulated {
+                    // Preview mode (no ffmpeg found): write a placeholder
+                    // sized for these settings — a 4K job comes out much
+                    // bigger than a 1080p one. Never a byte-for-byte copy
+                    // of the source, which made every "conversion" the
+                    // same file size as the original film.
+                    let snap = job.clone();
+                    let src = Path::new(&snap.source);
+                    if src.is_file() {
+                        let src_size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+                        let info = probe_media(src, ffprobe_exe.as_deref());
+                        let mut target = estimated_output_bytes(&snap, &info, src_size);
+                        if target == src_size && target > 0 {
+                            target += target / 100 + 1024;
+                        }
+                        if target > 0 {
+                            let _ = write_preview_output(&snap, &info, target);
+                        }
+                    }
+                }
+            }
+        }
+        self.rx = None;
+        self.progress = if success { 1.0 } else { self.progress };
+        // Move on to the next Ready job automatically.
+        self.start_next();
+    }
+
+    fn stop_encoding(&mut self) {
+        if let Some(idx) = self.current.take() {
+            if let Some(job) = self.jobs.get_mut(idx) {
+                job.status = "Ready".into();
+            }
+        }
+        self.rx = None;
+        self.paused = false;
+        self.progress = 0.0;
+        self.elapsed = 0.0;
+    }
+
+    fn toggle_pause(&mut self) {
+        if let Some(idx) = self.current {
+            self.paused = !self.paused;
+            if let Some(job) = self.jobs.get_mut(idx) {
+                job.status = if self.paused { "Paused".into() } else { "Encoding".into() };
+            }
+        }
+    }
+
+    fn tick_encoding(&mut self, dt: f32) {
+        if self.current.is_none() || self.paused {
+            return;
+        }
+        if self.simulated {
+            self.elapsed += dt;
+            self.progress = (self.elapsed / 9.0).clamp(0.0, 1.0);
+            if self.progress >= 1.0 {
+                self.finish_current(true);
+            }
+        } else if let Some(rx) = &self.rx {
+            let mut finished: Option<bool> = None;
+            loop {
+                match rx.try_recv() {
+                    Ok(EncodeMsg::Progress(p)) => {
+                        self.progress = p.clamp(0.0, 1.0);
+                    }
+                    Ok(EncodeMsg::Finished(ok)) => {
+                        finished = Some(ok);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = Some(false);
+                        break;
+                    }
+                }
+            }
+            if let Some(ok) = finished {
+                self.pending_finish = Some(ok);
+                self.finish_current(ok);
+            }
+        }
+    }
+
+    fn open_settings_for(&mut self, idx: usize) {
+        if let Some(job) = self.jobs.get(idx).cloned() {
+            self.set_format = job.format.clone();
+            self.set_preset = job.preset.clone();
+            self.set_output = job.output.clone();
+            self.set_width = job.width;
+            self.set_height = job.height;
+            self.set_fps = job.fps.clone();
+            self.set_bitrate = job.bitrate_kbps;
+            self.set_video = job.export_video;
+            self.set_audio = job.export_audio;
+            self.set_quality = job.quality.clone();
+            self.set_audio_codec = job.audio_codec.clone();
+            self.set_audio_channels = job.audio_channels.clone();
+            self.set_audio_bitrate = job.audio_bitrate_kbps;
+            self.set_audio_rate = job.audio_sample_rate;
+            self.set_split_mode = job.split_mode.clone();
+            self.set_split_disc = job.split_disc.clone();
+            self.set_split_parts = job.split_parts.max(2);
+            self.set_authoring = job.authoring_export.clone();
+            self.settings_job = Some(idx);
+        }
+    }
+
+    fn apply_settings(&mut self) {
+        if let Some(idx) = self.settings_job {
+            let mapped_output = self.map_output_path(&self.set_output.clone());
+            if let Some(job) = self.jobs.get_mut(idx) {
+                job.format = self.set_format.clone();
+                job.preset = self.set_preset.clone();
+                job.output = mapped_output;
+                job.width = self.set_width;
+                job.height = self.set_height;
+                job.fps = self.set_fps.clone();
+                job.bitrate_kbps = self.set_bitrate;
+                job.export_video = self.set_video;
+                job.export_audio = self.set_audio;
+                job.quality = self.set_quality.clone();
+                job.audio_codec = self.set_audio_codec.clone();
+                job.audio_channels = self.set_audio_channels.clone();
+                job.audio_bitrate_kbps = self.set_audio_bitrate;
+                job.audio_sample_rate = self.set_audio_rate;
+                job.split_mode = self.set_split_mode.clone();
+                job.split_disc = self.set_split_disc.clone();
+                job.split_parts = self.set_split_parts;
+                job.split_seconds = 0.0;
+                job.authoring_export = self.set_authoring.clone();
+                if job.status == "Done" || job.status == "Failed" {
+                    job.status = "Ready".into();
+                }
+            }
+        }
+        self.settings_job = None;
+    }
+
+    fn apply_preset_to_selected_job(&mut self, preset_idx: usize) {
+        let Some(preset) = self.preset_rows.get(preset_idx).cloned() else {
+            return;
+        };
+        if preset.format.is_empty() {
+            return;
+        }
+        let Some(job_idx) = self.selected_job else {
+            return;
+        };
+        if Some(job_idx) == self.current {
+            return;
+        }
+        let (mapped_source, mapped_output) = match self.jobs.get(job_idx) {
+            Some(existing) => {
+                let ms = self.map_source_path(&existing.source.clone());
+                let mo = self.map_output_path(&make_output(&ms, &preset.format));
+                (ms, mo)
+            }
+            None => (String::new(), String::new()),
+        };
+        if let Some(job) = self.jobs.get_mut(job_idx) {
+            job.format = preset.format.clone();
+            job.preset = preset.name.clone();
+            job.source = mapped_source;
+            job.output = mapped_output;
+            if let Some((w, h)) = parse_frame_size(&preset.frame_size) {
+                job.width = w;
+                job.height = h;
+            }
+            if !preset.frame_rate.is_empty() && preset.frame_rate != "-" {
+                job.fps = preset.frame_rate.clone();
+            }
+            if !preset.quality.is_empty() {
+                job.quality = preset.quality.clone();
+            }
+            // Bitrate column: video bitrate for video presets, and (for
+            // audio-only presets) the audio bitrate.
+            let br_num: Option<u32> = preset
+                .bitrate
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok());
+            let audio_only = is_audio_only_format(&preset.format);
+            if let Some(n) = br_num {
+                if audio_only {
+                    job.audio_bitrate_kbps = n;
+                } else if n > 0 {
+                    job.bitrate_kbps = n;
+                }
+            }
+            if !preset.audio_codec.is_empty() {
+                job.audio_codec = preset.audio_codec.clone();
+            }
+            if !preset.audio_channels.is_empty() {
+                job.audio_channels = preset.audio_channels.clone();
+            }
+            if preset.audio_bitrate_kbps > 0 {
+                job.audio_bitrate_kbps = preset.audio_bitrate_kbps;
+            }
+            if preset.audio_sample_rate > 0 {
+                job.audio_sample_rate = preset.audio_sample_rate;
+            }
+            if !preset.split_mode.is_empty() {
+                job.split_mode = preset.split_mode.clone();
+            }
+            if !preset.split_disc.is_empty() {
+                job.split_disc = preset.split_disc.clone();
+            }
+            if preset.split_parts > 0 {
+                job.split_parts = preset.split_parts;
+            }
+            if !preset.authoring_export.is_empty() {
+                job.authoring_export = preset.authoring_export.clone();
+            }
+            job.split_seconds = 0.0;
+            job.export_video = !audio_only;
+            job.export_audio = true;
+            if job.status == "Done" || job.status == "Failed" {
+                job.status = "Ready".into();
+            }
+        }
+    }
+
+    fn add_custom_preset(&mut self) {
+        // Insert a new preset right under "User Presets & Groups" (index 0).
+        let n = self
+            .preset_rows
+            .iter()
+            .filter(|r| r.user_owned)
+            .count()
+            + 1;
+        let base = self
+            .selected_preset
+            .and_then(|i| self.preset_rows.get(i).cloned())
+            .filter(|r| r.kind != RowKind::Group);
+        let row = match base {
+            Some(b) => PresetRow {
+                name: format!("My Preset {}", n),
+                user_owned: true,
+                level: 1,
+                ..b
+            },
+            None => PresetRow {
+                name: format!("My Preset {}", n),
+                format: "H.264".into(),
+                frame_size: "1920x1080".into(),
+                frame_rate: "25 fps".into(),
+                bitrate: "8000 kbps".into(),
+                level: 1,
+                kind: RowKind::Preset,
+                expanded: false,
+                user_owned: true,
+                quality: "Target Bitrate (1-Pass)".into(),
+                audio_codec: "AAC".into(),
+                audio_channels: "Stereo (2.0)".into(),
+                audio_bitrate_kbps: 256,
+                audio_sample_rate: 48000,
+                split_mode: "Single file (no split)".into(),
+                split_disc: "DVD-9 (8.5 GB)".into(),
+                split_parts: 0,
+                authoring_export: "None".into(),
+            },
+        };
+        self.preset_rows.insert(1, row);
+        self.selected_preset = Some(1);
+    }
+
+    fn remove_selected_preset(&mut self) {
+        if let Some(idx) = self.selected_preset {
+            if self
+                .preset_rows
+                .get(idx)
+                .map(|r| r.user_owned)
+                .unwrap_or(false)
+            {
+                self.preset_rows.remove(idx);
+                self.selected_preset = None;
+            }
+        }
+    }
+
+    // ---------- splitter / muxer ----------
+    fn open_splitter(&mut self) {
+        self.splitter_open = true;
+        // Offer the selected queue file straight away.
+        if self.sp_source.trim().is_empty() {
+            if let Some(job) = self
+                .selected_job
+                .and_then(|i| self.jobs.get(i).cloned())
+                .or_else(|| self.jobs.first().cloned())
+            {
+                self.sp_source = job.source.clone();
+                if self.sp_output.trim().is_empty() {
+                    self.sp_output = job.source.clone();
+                }
+            }
+        }
+    }
+
+    /// Fill the mode's main file box from the selected queue row.
+    fn splitter_use_selected(&mut self) {
+        let Some(job) = self
+            .selected_job
+            .and_then(|i| self.jobs.get(i).cloned())
+            .or_else(|| self.jobs.first().cloned())
+        else {
+            self.sp_status = "The queue is empty — add a file to the queue first, or type a file path.".into();
+            return;
+        };
+        match self.sp_mode.as_str() {
+            "mux" => {
+                self.add_mux_input(job.source.clone());
+            }
+            "join" => {
+                if !self.sp_join_files.iter().any(|f| f == &job.source) {
+                    if self.sp_join_input.trim().is_empty() {
+                        self.sp_join_input = job.source.clone();
+                    }
+                    self.sp_join_files.push(job.source.clone());
+                }
+                if self.sp_output.trim().is_empty() {
+                    self.sp_output = joined_output_path(&job.source);
+                }
+            }
+            "combine" => {
+                self.sp_source = job.source.clone();
+                if self.sp_output.trim().is_empty() {
+                    self.sp_output = make_output(&job.source, "MKV (Matroska)");
+                }
+            }
+            "demux" => {
+                self.sp_source = job.source.clone();
+                self.sp_streams.clear();
+                self.sp_streams_source.clear();
+                if self.sp_demux_dir.trim().is_empty() {
+                    self.sp_demux_dir = Path::new(&job.source)
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                }
+            }
+            _ => {
+                self.sp_source = job.source.clone();
+                self.sp_output = job.source.clone();
+            }
+        }
+        self.sp_status.clear();
+    }
+
+    /// Read the tracks inside one file of the mux input list (ffprobe or
+    /// ffmpeg), filling its track rows plus its length and size.
+    fn probe_mux_input(&mut self, i: usize) {
+        let Some(input) = self.sp_mux_inputs.get(i).cloned() else {
+            return;
+        };
+        let probe = self.ffprobe_path.clone().unwrap_or_default();
+        let ff = self.ffmpeg_path.clone().unwrap_or_default();
+        let duration = probe_duration_secs(&input.path, &probe);
+        let size = std::fs::metadata(&input.path).map(|m| m.len()).unwrap_or(0);
+        match probe_streams(&input.path, &probe, &ff) {
+            Ok(streams) => {
+                let n = streams.len();
+                if let Some(inp) = self.sp_mux_inputs.get_mut(i) {
+                    inp.streams = streams;
+                    inp.duration_secs = duration;
+                    inp.size_bytes = size;
+                    inp.error.clear();
+                }
+                self.sp_status = format!("Read {} track(s) from {}.", n, file_name(&input.path));
+            }
+            Err(e) => {
+                if let Some(inp) = self.sp_mux_inputs.get_mut(i) {
+                    inp.streams.clear();
+                    inp.error = e.clone();
+                    inp.duration_secs = duration;
+                    inp.size_bytes = size;
+                }
+                self.sp_status = e;
+            }
+        }
+    }
+
+    /// Add one file to the tsMuxer-style input list, reading its tracks.
+    fn add_mux_input(&mut self, path: String) {
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            self.sp_status = "Type a file path first, or use Add from queue.".into();
+            return;
+        }
+        if !Path::new(&path).is_file() {
+            self.sp_status = format!("That file was not found: {}", path);
+            return;
+        }
+        if self.sp_mux_inputs.iter().any(|i| i.path == path) {
+            self.sp_status = format!("{} is already in the list.", file_name(&path));
+            return;
+        }
+        self.sp_mux_inputs.push(MuxInput {
+            path: path.clone(),
+            ..Default::default()
+        });
+        let i = self.sp_mux_inputs.len() - 1;
+        self.probe_mux_input(i);
+        if self.sp_output.trim().is_empty() {
+            self.sp_output = mux_output_suggestion(&path);
+        }
+        self.sp_mux_input.clear();
+    }
+
+    /// Add the selected queue row's file to the mux input list.
+    fn add_mux_from_queue(&mut self) {
+        let Some(job) = self
+            .selected_job
+            .and_then(|i| self.jobs.get(i).cloned())
+            .or_else(|| self.jobs.first().cloned())
+        else {
+            self.sp_status =
+                "The queue is empty — add a file to the queue first, or type a file path.".into();
+            return;
+        };
+        self.add_mux_input(job.source);
+    }
+
+    fn tick_splitter(&mut self) {
+        let Some(rx) = &self.sp_rx else { return };
+        let mut finished: Option<(bool, String)> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(SplitMsg::Progress(p)) => {
+                    self.sp_progress = p.clamp(0.0, 1.0);
+                }
+                Ok(SplitMsg::Done(ok, msg)) => {
+                    finished = Some((ok, msg));
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = Some((false, "The splitter/muxer stopped unexpectedly.".into()));
+                    break;
+                }
+            }
+        }
+        if let Some((ok, msg)) = finished {
+            self.sp_rx = None;
+            self.sp_running = false;
+            self.sp_progress = if ok { 1.0 } else { 0.0 };
+            self.sp_status = msg;
+            if self.sp_mode == "split" && ok {
+                self.sp_outputs = collect_named_parts(&self.sp_output);
+            }
+        }
+    }
+
+    fn start_splitter(&mut self) {
+        if self.sp_running {
+            return;
+        }
+        let job = SplitterJob {
+            mode: self.sp_mode.clone(),
+            source: self.sp_source.trim().to_string(),
+            audio: self.sp_audio.trim().to_string(),
+            subtitle: self.sp_subtitle.trim().to_string(),
+            files: self.sp_join_files.clone(),
+            output: if self.sp_mode == "demux" {
+                self.sp_demux_dir.trim().to_string()
+            } else {
+                self.sp_output.trim().to_string()
+            },
+            split_by: if self.sp_mode == "mux" {
+                self.sp_mux_split.clone()
+            } else {
+                self.sp_split_by.clone()
+            },
+            segment_secs: (self.sp_minutes * 60 + self.sp_seconds) as f32,
+            parts: self.sp_parts.max(1),
+            size_mb: self.sp_size_mb.max(1),
+            streams: self.sp_streams.clone(),
+            mux_inputs: self.sp_mux_inputs.clone(),
+            chapters: self.sp_chapters.clone(),
+        };
+        // Plain-English checks before anything is written.
+        let problem: Option<String> = match job.mode.as_str() {
+            "mux" => {
+                if job.mux_inputs.is_empty() {
+                    Some("Add at least one file to the input list (Add file).".into())
+                } else if !job
+                    .mux_inputs
+                    .iter()
+                    .any(|i| i.streams.iter().any(|s| s.selected))
+                {
+                    Some("Tick at least one track (picture, sound or subtitles) to mux.".into())
+                } else if job.output.is_empty() {
+                    Some("Type where the muxed file should go (Output file).".into())
+                } else if let Some(input) =
+                    job.mux_inputs.iter().find(|i| !Path::new(&i.path).is_file())
+                {
+                    Some(format!("This input file was not found: {}", input.path))
+                } else if job.split_by == "time" && job.segment_secs <= 0.0 {
+                    Some("Each part needs to be longer than zero — set at least 1 minute, or a few seconds.".into())
+                } else {
+                    None
+                }
+            }
+            "join" => {
+                if job.files.len() < 2 {
+                    Some("Add at least two parts to join together.".into())
+                } else if job.output.is_empty() {
+                    Some("Type where the joined file should go (Output file).".into())
+                } else {
+                    job.files
+                        .iter()
+                        .find(|f| !Path::new(f.as_str()).is_file())
+                        .map(|f| format!("This part was not found: {}", f))
+                }
+            }
+            "combine" => {
+                if job.source.is_empty() || job.audio.is_empty() {
+                    Some("Type both files: the picture file and the sound file.".into())
+                } else if job.output.is_empty() {
+                    Some("Type where the combined file should go (Output file).".into())
+                } else if !Path::new(&job.source).is_file() {
+                    Some(format!("The video file was not found: {}", job.source))
+                } else if !Path::new(&job.audio).is_file() {
+                    Some(format!("The sound file was not found: {}", job.audio))
+                } else if !job.subtitle.is_empty() && !Path::new(&job.subtitle).is_file() {
+                    Some(format!("The subtitle file was not found: {}", job.subtitle))
+                } else {
+                    None
+                }
+            }
+            "demux" => {
+                if job.source.is_empty() {
+                    Some("Type the file to take apart, or click “Use selected queue file”.".into())
+                } else if !Path::new(&job.source).is_file() {
+                    Some(format!("That file was not found: {}", job.source))
+                } else if job.streams.is_empty() || self.sp_streams_source != job.source {
+                    Some("Click “Read streams” first, so the tracks inside this file are listed.".into())
+                } else if !job.streams.iter().any(|s| s.selected) {
+                    Some("Tick at least one stream (picture, sound or subtitles) to extract.".into())
+                } else {
+                    None
+                }
+            }
+            _ => {
+                if job.source.is_empty() {
+                    Some("Type the file to split (File to split), or click “Use selected queue file”.".into())
+                } else if !Path::new(&job.source).is_file() {
+                    Some(format!("That file was not found: {}", job.source))
+                } else if job.split_by == "time" && job.segment_secs <= 0.0 {
+                    Some("Each part needs to be longer than zero — set at least 1 minute, or a few seconds.".into())
+                } else if job.output.is_empty() {
+                    Some("Type the output file name — parts are numbered after it.".into())
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(p) = problem {
+            self.sp_status = p;
+            self.sp_progress = 0.0;
+            return;
+        }
+        self.sp_running = true;
+        self.sp_progress = 0.0;
+        self.sp_outputs.clear();
+        self.sp_status = "Working… (stream copy — nothing is re-encoded, so this is usually quick)".into();
+        let ffmpeg_exe = self.ffmpeg_path.clone().unwrap_or_default();
+        let ffprobe_exe = self.ffprobe_path.clone().unwrap_or_default();
+        let (tx, rx) = mpsc::channel::<SplitMsg>();
+        self.sp_rx = Some(rx);
+        std::thread::spawn(move || {
+            run_splitter_job(job, ffmpeg_exe, ffprobe_exe, tx);
+        });
+    }
+
+    // ---------- file search ----------
+    fn open_file_search(&mut self) {
+        if self.search_folder.trim().is_empty() {
+            self.search_folder = default_search_folder();
+        }
+        self.search_open = true;
+        // First time: look in the default folder straight away so results are waiting.
+        if !self.search_has_searched && !self.search_searching {
+            self.start_file_search();
+        }
+    }
+
+    fn stop_file_search(&mut self) {
+        if let Some(flag) = &self.search_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.search_cancel = None;
+        self.search_rx = None;
+        self.search_searching = false;
+    }
+
+    fn start_file_search(&mut self) {
+        self.stop_file_search();
+        let folder = self.search_folder.trim().to_string();
+        if folder.is_empty() {
+            self.search_error = "Please type or pick a folder to search in.".into();
+            return;
+        }
+        let root = PathBuf::from(&folder);
+        if !root.exists() {
+            self.search_error = format!("That folder does not exist: {}", folder);
+            return;
+        }
+        self.search_results.clear();
+        self.search_selected.clear();
+        self.search_error.clear();
+        self.search_truncated = false;
+        self.search_has_searched = true;
+        self.search_searching = true;
+        let (tx, rx) = mpsc::channel::<SearchMsg>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = Some(cancel.clone());
+        self.search_rx = Some(rx);
+        let query = self.search_text.clone();
+        let kind = self.search_kind;
+        let recursive = self.search_recursive;
+        std::thread::spawn(move || {
+            run_file_search(root, query, kind, recursive, cancel, tx);
+        });
+    }
+
+    fn tick_file_search(&mut self) {
+        let Some(rx) = &self.search_rx else { return };
+        let mut done = false;
+        let mut failed: Option<String> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(SearchMsg::Batch(batch)) => {
+                    self.search_results.extend(batch);
+                }
+                Ok(SearchMsg::Done { truncated }) => {
+                    self.search_truncated = truncated;
+                    done = true;
+                    break;
+                }
+                Ok(SearchMsg::Failed(msg)) => {
+                    failed = Some(msg);
+                    done = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done {
+            self.search_rx = None;
+            self.search_cancel = None;
+            self.search_searching = false;
+            self.search_results.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            if let Some(msg) = failed {
+                self.search_error = msg;
+            }
+        }
+    }
+
+    fn search_visible_indices(&self) -> Vec<usize> {
+        let q = self.search_text.trim().to_lowercase();
+        let queued: HashSet<String> = self
+            .jobs
+            .iter()
+            .map(|j| j.source.trim().to_lowercase())
+            .collect();
+        let mut out = Vec::new();
+        for (i, f) in self.search_results.iter().enumerate() {
+            if !q.is_empty() && !f.name.to_lowercase().contains(&q) {
+                continue;
+            }
+            if self.search_hide_queued
+                && queued.contains(&f.path.to_string_lossy().trim().to_lowercase())
+            {
+                continue;
+            }
+            out.push(i);
+        }
+        out
+    }
+
+    fn search_selected_count(&self) -> usize {
+        self.search_results
+            .iter()
+            .filter(|f| self.search_selected.contains(&f.path.to_string_lossy().to_string()))
+            .count()
+    }
+
+    fn add_selected_search_results(&mut self) {
+        let visible = self.search_visible_indices();
+        let mut chosen: Vec<FoundFile> = visible
+            .into_iter()
+            .filter_map(|i| self.search_results.get(i).cloned())
+            .filter(|f| self.search_selected.contains(&f.path.to_string_lossy().to_string()))
+            .collect();
+        chosen.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        let format = self.search_format.clone();
+        let mut added = 0usize;
+        for f in chosen {
+            let src = f.path.to_string_lossy().to_string();
+            let lower = src.trim().to_lowercase();
+            if self.jobs.iter().any(|j| j.source.trim().to_lowercase() == lower) {
+                continue;
+            }
+            self.add_job(src, format.clone(), "Custom".into());
+            added += 1;
+        }
+        self.search_selected.clear();
+        if added > 0 {
+            self.search_open = false;
+        } else {
+            self.search_error =
+                "Those files are already in the queue. Unticked duplicates are skipped.".into();
+        }
+    }
+
+    // ---------- traditional open-folder browser ----------
+    fn refresh_browse_listing(&mut self) {
+        self.browse_folders.clear();
+        self.browse_files.clear();
+        self.browse_error.clear();
+        if self.browse_current.trim().is_empty() {
+            // "This PC" drives view.
+            self.browse_folders = list_drives();
+            return;
+        }
+        let root = PathBuf::from(self.browse_current.trim());
+        if !root.is_dir() {
+            self.browse_error = format!(
+                "That folder does not exist or can't be opened: {}",
+                root.to_string_lossy()
+            );
+            return;
+        }
+        let q = self.browse_filter.trim().to_lowercase();
+        let entries = match std::fs::read_dir(&root) {
+            Ok(e) => e,
+            Err(err) => {
+                self.browse_error = format!("Couldn't open that folder: {}", err);
+                return;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if path.is_dir() {
+                if q.is_empty() || name.to_lowercase().contains(&q) {
+                    self.browse_folders.push(path);
+                }
+            } else if path.is_file()
+                && kind_matches(&path, self.browse_kind)
+                && (q.is_empty() || name.to_lowercase().contains(&q))
+            {
+                let (size, modified) = match std::fs::metadata(&path) {
+                    Ok(md) => (
+                        md.len(),
+                        md.modified().map(fmt_modified).unwrap_or_default(),
+                    ),
+                    Err(_) => (0, String::new()),
+                };
+                self.browse_files.push(FoundFile {
+                    folder: root.to_string_lossy().to_string(),
+                    path,
+                    name,
+                    size,
+                    modified,
+                });
+            }
+        }
+        let by_name = |a: &PathBuf, b: &PathBuf| {
+            a.file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .cmp(&b.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+        };
+        self.browse_folders.sort_by(by_name);
+        self.browse_files
+            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    }
+
+    fn browse_set_current(&mut self, target: String) {
+        self.browse_current = target;
+        self.browse_selected.clear();
+        self.browse_selected_folder.clear();
+        self.refresh_browse_listing();
+    }
+
+    fn browse_go(&mut self, target: String) {
+        let target = target.trim().to_string();
+        if target == self.browse_current {
+            self.refresh_browse_listing();
+            return;
+        }
+        self.browse_back.push(self.browse_current.clone());
+        self.browse_forward.clear();
+        self.browse_set_current(target);
+    }
+
+    fn browse_back_click(&mut self) {
+        if let Some(prev) = self.browse_back.pop() {
+            self.browse_forward.push(self.browse_current.clone());
+            self.browse_set_current(prev);
+        }
+    }
+
+    fn browse_forward_click(&mut self) {
+        if let Some(next) = self.browse_forward.pop() {
+            self.browse_back.push(self.browse_current.clone());
+            self.browse_set_current(next);
+        }
+    }
+
+    fn browse_up_click(&mut self) {
+        if self.browse_current.trim().is_empty() {
+            return;
+        }
+        let p = PathBuf::from(self.browse_current.trim());
+        let target = match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                parent.to_string_lossy().to_string()
+            }
+            _ => String::new(), // at a drive root: go up to "This PC"
+        };
+        self.browse_go(target);
+    }
+
+    fn open_browse(&mut self, mode: u8) {
+        self.browse_mode = mode;
+        self.browse_open = true;
+        self.browse_selected.clear();
+        self.browse_selected_folder.clear();
+        self.browse_back.clear();
+        self.browse_forward.clear();
+        let start = match mode {
+            1 => {
+                let from_dlg = Path::new(&self.dlg_source)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if !from_dlg.is_empty() && Path::new(&from_dlg).is_dir() {
+                    from_dlg
+                } else {
+                    default_search_folder()
+                }
+            }
+            2 if Path::new(&self.wf_path).is_dir() => self.wf_path.trim().to_string(),
+            3 if Path::new(&self.search_folder).is_dir() => {
+                self.search_folder.trim().to_string()
+            }
+            _ => default_search_folder(),
+        };
+        self.browse_current = start;
+        self.refresh_browse_listing();
+    }
+
+    fn browse_accept_file(&mut self, path: String) {
+        match self.browse_mode {
+            1 => {
+                self.dlg_source = path.clone();
+                self.dlg_output = make_output(&path, &self.dlg_format.clone());
+                self.dlg_error.clear();
+                self.browse_open = false;
+            }
+            2 | 3 => {
+                if let Some(parent) = Path::new(&path).parent() {
+                    let p = parent.to_string_lossy().to_string();
+                    self.browse_go(p);
+                }
+            }
+            _ => {
+                let lower = path.trim().to_lowercase();
+                if self
+                    .jobs
+                    .iter()
+                    .any(|j| j.source.trim().to_lowercase() == lower)
+                {
+                    self.browse_error =
+                        "That file is already in the queue. Click another file.".to_string();
+                } else {
+                    let format = self.browse_format.clone();
+                    self.add_job(path, format, "Custom".into());
+                    self.browse_open = false;
+                }
+            }
+        }
+    }
+
+    fn browse_confirm(&mut self) {
+        match self.browse_mode {
+            1 => {
+                let mut chosen: Vec<String> = self.browse_selected.iter().cloned().collect();
+                chosen.sort_by(|a, b| {
+                    file_name(a)
+                        .to_lowercase()
+                        .cmp(&file_name(b).to_lowercase())
+                });
+                if let Some(first) = chosen.into_iter().next() {
+                    self.dlg_source = first.clone();
+                    self.dlg_output = make_output(&first, &self.dlg_format.clone());
+                    self.dlg_error.clear();
+                    self.browse_open = false;
+                } else {
+                    self.browse_error =
+                        "Click a file in the list first, then click Open.".to_string();
+                }
+            }
+            2 => {
+                let cur = self.browse_current.trim().to_string();
+                if cur.is_empty() {
+                    self.browse_error =
+                        "Double-click a drive or folder first, then click Choose This Folder."
+                            .to_string();
+                } else {
+                    self.wf_path = cur.clone();
+                    self.wf_output = format!("{}\\Encoded", cur.trim_end_matches(['\\', '/']));
+                    self.wf_error.clear();
+                    self.browse_open = false;
+                }
+            }
+            3 => {
+                let cur = self.browse_current.trim().to_string();
+                if cur.is_empty() {
+                    self.browse_error =
+                        "Double-click a drive or folder first, then click Search in This Folder."
+                            .to_string();
+                } else {
+                    self.search_folder = cur;
+                    self.browse_open = false;
+                    self.start_file_search();
+                }
+            }
+            _ => {
+                let mut chosen: Vec<String> = self.browse_selected.iter().cloned().collect();
+                chosen.sort_by(|a, b| {
+                    file_name(a)
+                        .to_lowercase()
+                        .cmp(&file_name(b).to_lowercase())
+                });
+                let format = self.browse_format.clone();
+                let mut added = 0usize;
+                for path in chosen {
+                    let lower = path.trim().to_lowercase();
+                    if self
+                        .jobs
+                        .iter()
+                        .any(|j| j.source.trim().to_lowercase() == lower)
+                    {
+                        continue;
+                    }
+                    self.add_job(path, format.clone(), "Custom".into());
+                    added += 1;
+                }
+                self.browse_selected.clear();
+                if added > 0 {
+                    self.browse_open = false;
+                } else {
+                    self.browse_error =
+                        "No new files chosen. Click a file to tick it, or those files are already in the queue."
+                            .to_string();
+                }
+            }
+        }
+    }
+}
+
+fn parse_fps_value(fps: &str) -> Option<String> {
+    let t = fps.trim().to_lowercase();
+    if t.is_empty() || t.starts_with("var") || t == "-" {
+        return None;
+    }
+    let num = t.trim_end_matches("fps").trim();
+    // keep only digits and dots (e.g. "23.976")
+    let cleaned: String = num.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+    if cleaned.is_empty() || cleaned == "." {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn video_encoder_for_format(format: &str) -> &'static str {
+    let f = format.to_lowercase();
+    if f.contains("uhd") {
+        "libx265"
+    } else if f.contains("prores") {
+        "prores_ks"
+    } else if f.contains("dnx") {
+        "dnxhd"
+    } else if f.contains("webm") || f.contains("vp9") {
+        "libvpx-vp9"
+    } else if f.contains("av1") {
+        "libaom-av1"
+    } else if f.contains("mpeg-2") || f.contains("dvd") {
+        "mpeg2video"
+    } else if f.contains("mpeg-4") {
+        "mpeg4"
+    } else if f.contains("hevc") || f.contains("h.265") {
+        "libx265"
+    } else if f.contains("gif") {
+        "gif"
+    } else {
+        "libx264"
+    }
+}
+
+fn audio_encoder_for_codec(codec: &str) -> &'static str {
+    let c = codec.to_lowercase();
+    // Atmos first: E-AC-3 JOC must not fall through to plain AC-3, and
+    // TrueHD Atmos is copied unchanged with its object metadata.
+    if c.contains("dolby atmos") && (c.contains("e-ac-3") || c.contains("joc")) {
+        "eac3"
+    } else if c.contains("dolby atmos") {
+        "copy"
+    } else if c.contains("copy") {
+        "copy"
+    } else if c.contains("mp3") {
+        "libmp3lame"
+    } else if c.contains("ac-3") || c.contains("ac3") {
+        "ac3"
+    } else if c.contains("dts-hd") {
+        "copy"
+    } else if c.contains("dts") {
+        "dts"
+    } else if c.contains("truehd") {
+        "copy"
+    } else if c.contains("lpcm") {
+        "pcm_s24le"
+    } else if c.contains("flac") {
+        "flac"
+    } else if c.contains("wav pcm 16") {
+        "pcm_s16le"
+    } else if c.contains("wav") {
+        "pcm_s24le"
+    } else if c.contains("aiff") {
+        "pcm_s16be"
+    } else if c.contains("vorbis") || c.contains("ogg") {
+        "libvorbis"
+    } else if c.contains("opus") {
+        "libopus"
+    } else if c.contains("mp2") {
+        "mp2"
+    } else {
+        "aac"
+    }
+}
+
+fn audio_is_lossless(codec: &str) -> bool {
+    let c = codec.to_lowercase();
+    // E-AC-3 JOC Atmos is a lossy streaming encode with a real bitrate.
+    if c.contains("dolby atmos") && (c.contains("e-ac-3") || c.contains("joc")) {
+        return false;
+    }
+    c.contains("lossless")
+        || c.contains("copy")
+        || c.contains("pcm")
+        || c.contains("flac")
+        || c.contains("lpcm")
+        || c.contains("aiff")
+}
+
+/// Highest video bitrate (kbps) a disc format allows; 0 = no disc cap.
+/// Published ceilings: DVD-Video MPEG-2 video alone may reach 9,800 kbps,
+/// but 8,000 is the widely safe authoring limit (Encore's DVD maximum and
+/// what nearly every player handles); Blu-ray video 40,000; Ultra HD
+/// Blu-ray video about 82,000; AVCHD about 24,000.
+fn disc_bitrate_cap(format: &str) -> u32 {
+    let f = format.to_lowercase();
+    if f.contains("uhd") {
+        82000
+    } else if f.contains("blu-ray") || f.contains("m2ts transport") {
+        40000
+    } else if f.contains("dvd") {
+        8000
+    } else if f.contains("avchd") || f.contains("mts (") {
+        24000
+    } else {
+        0
+    }
+}
+
+/// Highest combined video+audio bitrate (kbps) a disc format allows;
+/// 0 = no disc cap. DVD-Video payload: 10,080 kbps raw, 9,800 used as the
+/// safe authoring ceiling. Blu-ray transport stream: 48,000. Ultra HD
+/// Blu-ray streams run up to about 128,000 on BD-66/100 (disc data rates
+/// 92/123/144 Mbit/s include the container overhead).
+fn disc_total_cap(format: &str) -> u32 {
+    let f = format.to_lowercase();
+    if f.contains("uhd") {
+        128000
+    } else if f.contains("blu-ray") || f.contains("m2ts transport") {
+        48000
+    } else if f.contains("dvd") {
+        9800
+    } else if f.contains("avchd") || f.contains("mts (") {
+        40000
+    } else {
+        0
+    }
+}
+
+/// Highest audio bitrate (kbps) allowed for this codec on a disc format;
+/// 0 = no cap from the spec. DVD-Video: AC-3 up to 448, MP2 up to 912,
+/// DTS up to about 1,536, PCM up to 6,144. Blu-ray/Ultra HD add AC-3/E-AC-3
+/// up to 640/768. (Dolby Atmos E-AC-3 JOC is separately capped at 768.)
+fn disc_audio_bitrate_cap(format: &str, codec: &str) -> u32 {
+    let f = format.to_lowercase();
+    let c = codec.to_lowercase();
+    let is_disc = f.contains("dvd") || f.contains("blu-ray") || f.contains("avchd") || f.contains("mts");
+    if !is_disc {
+        return 0;
+    }
+    if c.contains("dolby atmos") && (c.contains("e-ac-3") || c.contains("joc")) {
+        return 768;
+    }
+    if c.contains("mp2") || c.contains("mpeg audio") {
+        return 912;
+    }
+    if c.contains("ac-3") || c.contains("ac3") || c.contains("eac3") {
+        // DVD-Video AC-3 is capped at 448 kbps; Blu-ray allows 640.
+        return if f.contains("dvd") && !f.contains("blu-ray") {
+            448
+        } else {
+            640
+        };
+    }
+    if c.contains("dts") {
+        return 1536;
+    }
+    if c.contains("pcm") || c.contains("lpcm") {
+        return if f.contains("dvd") && !f.contains("blu-ray") {
+            6144
+        } else {
+            27648
+        };
+    }
+    0
+}
+
+/// Estimated audio bitrate (kbps) a job will actually use: the capped
+/// target when one is set, otherwise a planning estimate for lossless
+/// audio (PCM from rate/bits/channels, FLAC/TrueHD/DTS-HD copy approx).
+/// Returns 0 when no audio is exported.
+fn job_audio_kbps_estimate(job: &Job) -> u32 {
+    if !job.export_audio {
+        return 0;
+    }
+    let cap = disc_audio_bitrate_cap(&job.format, &job.audio_codec);
+    if job.audio_bitrate_kbps > 0 {
+        let v = if cap > 0 {
+            job.audio_bitrate_kbps.min(cap)
+        } else {
+            job.audio_bitrate_kbps
+        };
+        return v;
+    }
+    if is_atmos_joc_codec(&job.audio_codec) {
+        return 768;
+    }
+    if !audio_is_lossless(&job.audio_codec) {
+        return if channel_count(&job.audio_channels) > 2 {
+            384
+        } else {
+            256
+        };
+    }
+    let c = job.audio_codec.to_lowercase();
+    let rate = if job.audio_sample_rate > 0 {
+        job.audio_sample_rate as u32
+    } else {
+        48000
+    };
+    let channels = channel_count(&job.audio_channels).max(1);
+    if c.contains("pcm") || c.contains("lpcm") || c.contains("aiff") {
+        // Explicit "16-bit" stays 16; LPCM and 24-bit labels are 24-bit.
+        let bits: u32 = if c.contains("16") { 16 } else { 24 };
+        return (rate * bits * channels / 1000).max(256);
+    }
+    if c.contains("flac") {
+        return 1200 * channels / 2;
+    }
+    // TrueHD / DTS-HD / copy: plan on a typical lossless stream share.
+    3000
+}
+
+/// The video bitrate (kbps) a job will actually be encoded at: the
+/// requested target, capped by the disc video ceiling and then by the
+/// combined video+audio ceiling for its format.
+fn effective_video_bitrate(job: &Job) -> u32 {
+    let mut v = job.bitrate_kbps.max(100);
+    let cap = disc_bitrate_cap(&job.format);
+    if cap > 0 && v > cap {
+        v = cap;
+    }
+    let total_cap = disc_total_cap(&job.format);
+    if total_cap > 0 && job.export_audio {
+        let a = job_audio_kbps_estimate(job);
+        if a > 0 && v + a > total_cap {
+            v = total_cap.saturating_sub(a).max(100);
+        }
+    }
+    v
+}
+
+/// Picture sizes a disc format allows (width x height), largest first.
+/// DVD-Video: 720x576 (PAL, 25 fps) or 720x480 (NTSC, 29.97 fps), plus the
+/// smaller 704/352 variants (the full sizes are used here). Blu-ray:
+/// 1920x1080, 1280x720, 720x576, 720x480 (1440x1080 also allowed by newer
+/// profiles). Ultra HD Blu-ray adds 3840x2160. Empty = no disc rule.
+fn disc_frame_sizes(format: &str) -> &'static [(u32, u32)] {
+    let f = format.to_lowercase();
+    if f.contains("uhd") {
+        &[(3840, 2160), (1920, 1080), (1280, 720), (720, 576), (720, 480)]
+    } else if f.contains("blu-ray") || f.contains("avchd") || f.contains("mts") || f.contains("m2ts") {
+        &[(1920, 1080), (1280, 720), (720, 576), (720, 480)]
+    } else if f.contains("dvd") {
+        &[(720, 576), (720, 480)]
+    } else {
+        &[]
+    }
+}
+
+/// Snap a requested picture size to one the disc format allows: DVD picks
+/// PAL (720x576) for 25 fps sources and NTSC (720x480) otherwise; Blu-ray
+/// and UHD keep an allowed size as-is, otherwise take the largest allowed
+/// size that is not bigger than requested. Non-disc formats pass through.
+fn spec_frame_size(format: &str, width: u32, height: u32, fps: &str) -> (u32, u32) {
+    let sizes = disc_frame_sizes(format);
+    if sizes.is_empty() || width < 16 || height < 16 {
+        return (width, height);
+    }
+    let f = format.to_lowercase();
+    if f.contains("dvd") && !f.contains("blu-ray") {
+        let pal = fps.contains("25");
+        return if pal { (720, 576) } else { (720, 480) };
+    }
+    if sizes.contains(&(width, height)) {
+        return (width, height);
+    }
+    let area = width as u64 * height as u64;
+    for &(w, h) in sizes {
+        if (w as u64) * (h as u64) <= area {
+            return (w, h);
+        }
+    }
+    *sizes.last().unwrap()
+}
+
+const SPLIT_MODES: [&str; 3] = [
+    "Single file (no split)",
+    "Split to fit disc size",
+    "Split into equal parts",
+];
+
+const AUTHORING_CHOICES: [&str; 3] = ["None", "Adobe Encore", "DiscCraft"];
+
+/// Disc capacities offered for "split to fit disc size" / fit-to-disc.
+/// Labels carry the marketed capacity; usable bytes below leave room for
+/// filesystem/menu overhead.
+const DISC_TARGETS: [&str; 7] = [
+    "DVD-5 (4.7 GB)",
+    "DVD-9 (8.5 GB)",
+    "BD-25 (25 GB)",
+    "BD-50 (50 GB)",
+    "UHD BD-50 (50 GB)",
+    "UHD BD-66 (66 GB)",
+    "UHD BD-100 (100 GB)",
+];
+
+/// Usable payload bytes for a disc target label (about 93-95% of the
+/// marketed capacity, leaving room for menus/filesystem).
+fn disc_capacity_bytes(label: &str) -> u64 {
+    // bytes = decimal GB * 1e9, rounded down to a usable share.
+    let gb = |v: u64, share_pct: u64| v * 1_000_000_000 * share_pct / 100;
+    let l = label.to_lowercase();
+    if l.contains("100") {
+        gb(100, 94)
+    } else if l.contains("66") {
+        gb(66, 94)
+    } else if l.contains("50") {
+        gb(50, 93)
+    } else if l.contains("25") {
+        gb(25, 92)
+    } else if l.contains("8.5") || l.contains("dvd-9") {
+        gb(8, 93) + 500_000_000 * 93 / 100
+    } else if l.contains("4.7") || l.contains("dvd-5") || l.contains("dvd") {
+        gb(4, 93) + 700_000_000 * 93 / 100
+    } else {
+        0
+    }
+}
+
+/// Video bitrate (kbps) that makes `duration_secs` of this job fit the
+/// disc capacity, keeping the job's audio and the disc's spec ceilings.
+/// Returns 0 when the duration or capacity is unknown/too small.
+fn fit_bitrate_kbps(job: &Job, duration_secs: f32, capacity_bytes: u64) -> u32 {
+    if duration_secs <= 0.0 || capacity_bytes == 0 {
+        return 0;
+    }
+    // 4% kept back for container/menu overhead inside the capacity.
+    let usable_kbps = capacity_bytes as f64 * 0.96 * 8.0 / duration_secs as f64 / 1000.0;
+    let audio = job_audio_kbps_estimate(job) as f64;
+    let mut v = (usable_kbps - audio).floor() as i64;
+    if v < 100 {
+        return 0;
+    }
+    let cap = disc_bitrate_cap(&job.format);
+    if cap > 0 && v > cap as i64 {
+        v = cap as i64;
+    }
+    let total_cap = disc_total_cap(&job.format);
+    if total_cap > 0 && v as u32 + job_audio_kbps_estimate(job) > total_cap {
+        v = (total_cap - job_audio_kbps_estimate(job)) as i64;
+    }
+    if v < 100 {
+        0
+    } else {
+        v as u32
+    }
+}
+
+/// Segment length (seconds) for a split job, from its split mode, the
+/// disc capacity (one part per disc at the planned total bitrate) or the
+/// equal-parts count. 0 = no split (or duration unknown for equal parts;
+/// disc-size mode can split a live encode by rate alone is not used, so
+/// an unknown duration also yields 0 and the encode stays single-file).
+fn split_seconds_for(job: &Job, duration_secs: f32) -> f32 {
+    if job.split_mode.contains("equal parts") {
+        let parts = job.split_parts.max(2) as f32;
+        if duration_secs > 0.0 {
+            duration_secs / parts
+        } else {
+            0.0
+        }
+    } else if job.split_mode.contains("fit disc") {
+        let cap_bytes = disc_capacity_bytes(&job.split_disc);
+        if cap_bytes == 0 {
+            return 0.0;
+        }
+        let total_kbps = effective_video_bitrate(job) as f64
+            + if job.export_audio {
+                job_audio_kbps_estimate(job) as f64
+            } else {
+                0.0
+            };
+        if total_kbps <= 0.0 {
+            return 0.0;
+        }
+        // One part holds about 93% of a disc (the same usable share used
+        // for the capacities), so parts stay safely inside one disc.
+        (cap_bytes as f64 * 8.0 / (total_kbps * 1000.0)) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Number of parts a split of this length produces (at least 1).
+fn split_part_count(job: &Job, duration_secs: f32) -> u32 {
+    let seg = split_seconds_for(job, duration_secs);
+    if seg <= 0.0 || duration_secs <= 0.0 {
+        if job.split_mode.contains("equal parts") {
+            return job.split_parts.max(2);
+        }
+        return 1;
+    }
+    ((duration_secs as f64 / seg as f64).ceil() as u32).max(1)
+}
+
+/// ffmpeg segment-muxer output pattern: `Film_1.mpg` -> `Film_1_%03d.mpg`
+/// (parts are Film_1_000.mpg, Film_1_001.mpg, ... in import order).
+fn split_output_pattern(output: &str) -> String {
+    let p = Path::new(output);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "part".to_string());
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "mpg".to_string());
+    let name = format!("{}_%03d.{}", stem, ext);
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().to_string()
+        }
+        _ => name,
+    }
+}
+
+/// Path of split part `n` (0-based) for a plain output path.
+fn split_part_path(output: &str, n: u32) -> String {
+    let p = Path::new(output);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "part".to_string());
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "mpg".to_string());
+    let name = format!("{}_{:03}.{}", stem, n, ext);
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().to_string()
+        }
+        _ => name,
+    }
+}
+
+/// File extension for the video-only authoring file of a format.
+fn authoring_video_ext(format: &str) -> &'static str {
+    let f = format.to_lowercase();
+    if f.contains("mts (") {
+        "mts"
+    } else if f.contains("blu-ray") || f.contains("uhd") || f.contains("avchd") || f.contains("m2ts") {
+        "m2ts"
+    } else if f.contains("mpeg-2") || f.contains("dvd") {
+        "mpg"
+    } else {
+        format_ext(format)
+    }
+}
+
+/// File extension for the audio-only authoring file of a codec.
+fn authoring_audio_ext(codec: &str) -> &'static str {
+    let c = codec.to_lowercase();
+    if c.contains("dolby atmos") && c.contains("truehd") {
+        "thd"
+    } else if c.contains("truehd") {
+        "thd"
+    } else if c.contains("dts-hd") {
+        "dtshd"
+    } else if c.contains("dts") {
+        "dts"
+    } else if c.contains("mp3") {
+        "mp3"
+    } else if c.contains("mp2") || c.contains("mpeg audio") {
+        "mp2"
+    } else if c.contains("flac") {
+        "flac"
+    } else if c.contains("vorbis") || c.contains("ogg") {
+        "ogg"
+    } else if c.contains("opus") {
+        "opus"
+    } else if c.contains("ac-3") || c.contains("ac3") || c.contains("e-ac-3") {
+        "ac3"
+    } else if c.contains("aiff") {
+        "aif"
+    } else if c.contains("wav") || c.contains("pcm") || c.contains("lpcm") {
+        "wav"
+    } else {
+        "aac"
+    }
+}
+
+fn authoring_path(output: &str, suffix: &str, ext: &str) -> String {
+    let p = Path::new(output);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_string());
+    let name = format!("{}_{}.{}", stem, suffix, ext);
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().to_string()
+        }
+        _ => name,
+    }
+}
+
+/// Video-only file for an authoring export (same stem, `_video` suffix).
+fn authoring_video_path(output: &str, format: &str) -> String {
+    authoring_path(output, "video", authoring_video_ext(format))
+}
+
+/// Audio-only file for an authoring export (same stem, `_audio` suffix).
+fn authoring_audio_path(output: &str, codec: &str) -> String {
+    authoring_path(output, "audio", authoring_audio_ext(codec))
+}
+
+/// Notes sheet written next to an authoring export: what each file is,
+/// the disc spec it was encoded to, and how to import the pair (in
+/// numbered order when split) into Adobe Encore or DiscCraft.
+fn authoring_manifest_text(job: &Job, duration_secs: f32) -> String {
+    let target = if job.authoring_export.is_empty() {
+        "DiscCraft".to_string()
+    } else {
+        job.authoring_export.clone()
+    };
+    let video = authoring_video_path(&job.output, &job.format);
+    let audio = authoring_audio_path(&job.output, &job.audio_codec);
+    let (w, h) = spec_frame_size(&job.format, job.width, job.height, &job.fps);
+    let parts = split_part_count(job, duration_secs);
+    let mut part_lines = String::new();
+    if parts > 1 {
+        for n in 0..parts {
+            part_lines.push_str(&format!(
+                "  part {:03}: video {}  audio {}\n",
+                n + 1,
+                split_part_path(&video, n),
+                split_part_path(&audio, n)
+            ));
+        }
+    }
+    format!(
+        "ChimeraCraft authoring export for {target}\n\
+         ======================================\n\
+         Source: {src}\n\
+         Video: {video}  ({fmt}, {w}x{h}, {fps}, {vbr} kbps)\n\
+         Audio: {audio}  ({acodec}, {ach}, {ar} Hz{abr})\n\
+         {split} \
+         How to import:\n\
+         - Import the video file and the audio file into {target} and place them together on the same timeline/track.\n\
+         {parts} \
+         - The streams already meet the disc limits for this format, so choose \"do not transcode\" / use-as-is in the authoring program when it offers that choice.\n\
+         - Burn/author one disc per split part when the title was split to fit disc size.\n",
+        src = job.source,
+        fmt = job.format,
+        w = w,
+        h = h,
+        fps = job.fps,
+        vbr = effective_video_bitrate(job),
+        audio = audio,
+        acodec = job.audio_codec,
+        ach = job.audio_channels,
+        ar = job.audio_sample_rate,
+        abr = if job.audio_bitrate_kbps > 0 {
+            format!(", {} kbps", job.audio_bitrate_kbps)
+        } else {
+            String::new()
+        },
+        split = if parts > 1 {
+            format!("Split into {parts} parts (numbered, in order).\n")
+        } else {
+            String::new()
+        },
+        parts = part_lines,
+        target = target,
+        video = video,
+    )
+}
+
+fn sequence_output_path(dst: &str, format: &str) -> String {
+    let f = format.to_lowercase();
+    if !(f.contains("sequence") || f.contains("bitmap") || f.contains("targa")) {
+        return dst.to_string();
+    }
+    let p = Path::new(dst);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "frame".to_string());
+    let ext = format_ext(format);
+    let name = format!("{}_%06d.{}", stem, ext);
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().to_string()
+        }
+        _ => name,
+    }
+}
+
+/// Build the ffmpeg argument list for a job. `pass` is 0 for a normal encode,
+/// 1 for the silent first pass of a two-pass encode and 2 for its second pass.
+fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<String> {
+    let fmt = job.format.to_lowercase();
+    let audio_only = is_audio_only_format(&job.format);
+    let image_seq = is_image_sequence_format(&job.format) && !audio_only;
+    let is_gif = fmt.contains("gif");
+    // Stream Copy quality: a remux — picture and sound pass through
+    // unchanged into the new container (no filters, no bitrates).
+    let stream_copy = is_stream_copy_quality(&job.quality);
+    let want_video = job.export_video && !audio_only && pass != 255;
+    let want_audio = job.export_audio && !image_seq && !is_gif && pass != 1;
+
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        job.source.clone(),
+    ];
+
+    if want_video {
+        let encoder = if stream_copy {
+            "copy"
+        } else if image_seq {
+            match format_ext(&job.format) {
+                "png" => "png",
+                "jpg" => "mjpeg",
+                "tif" => "tiff",
+                "dpx" => "dpx",
+                _ => "png",
+            }
+        } else {
+            video_encoder_for_format(&job.format)
+        };
+        args.push("-c:v".into());
+        args.push(encoder.into());
+
+        // Filters: scale to the chosen size (even dimensions) and, when a
+        // fixed frame rate was picked, convert to that frame rate.
+        let mut filters: Vec<String> = Vec::new();
+        if !stream_copy && job.width >= 16 && job.height >= 16 {
+            // Disc formats snap to a size the disc spec allows (DVD:
+            // 720x576 PAL / 720x480 NTSC; Blu-ray/UHD: the allowed set).
+            let (sw, sh) = spec_frame_size(&job.format, job.width, job.height, &job.fps);
+            let w = (sw / 2 * 2).max(16);
+            let h = (sh / 2 * 2).max(16);
+            filters.push(format!("scale={}:{}:flags=lanczos", w, h));
+        }
+        if let Some(fps) = parse_fps_value(&job.fps) {
+            if !stream_copy && (is_gif || image_seq || !job.fps.to_lowercase().starts_with("var")) {
+                filters.push(format!("fps={}", fps));
+            }
+        }
+        if !filters.is_empty() {
+            args.push("-vf".into());
+            args.push(filters.join(","));
+        }
+
+        let quality = job.quality.to_lowercase();
+        let target_mode = quality.contains("target bitrate");
+        // Disc formats never exceed their published ceilings: the video
+        // cap and the combined video+audio cap for the format.
+        let vbitrate = effective_video_bitrate(job);
+        let crf: u32 = if quality.contains("highest") {
+            12
+        } else if quality.contains("medium") {
+            21
+        } else if quality.contains("low") {
+            26
+        } else if quality.contains("match source") {
+            18
+        } else {
+            16 // High Quality (VBR) and the default
+        };
+        let speed = if quality.contains("highest") {
+            "slow"
+        } else if quality.contains("medium") {
+            "fast"
+        } else if quality.contains("low") {
+            "veryfast"
+        } else {
+            "medium"
+        };
+
+        match encoder {
+            "libx264" => {
+                args.push("-preset".into());
+                args.push(speed.into());
+                args.push("-pix_fmt".into());
+                args.push("yuv420p".into());
+                if is_ts_format(&job.format) {
+                    args.push("-profile:v".into());
+                    args.push("high".into());
+                    args.push("-level".into());
+                    args.push("4.1".into());
+                }
+                if target_mode {
+                    args.push("-b:v".into());
+                    args.push(format!("{}k", vbitrate));
+                    args.push("-maxrate".into());
+                    args.push(format!("{}k", vbitrate));
+                    args.push("-bufsize".into());
+                    args.push(format!("{}k", vbitrate * 2));
+                } else {
+                    args.push("-crf".into());
+                    args.push(crf.to_string());
+                }
+            }
+            "libx265" => {
+                args.push("-preset".into());
+                args.push(speed.into());
+                if fmt.contains("uhd") {
+                    args.push("-pix_fmt".into());
+                    args.push("yuv420p10le".into());
+                    args.push("-profile:v".into());
+                    args.push("main10".into());
+                    args.push("-tag:v".into());
+                    args.push("hvc1".into());
+                } else {
+                    args.push("-pix_fmt".into());
+                    args.push("yuv420p".into());
+                }
+                if target_mode {
+                    args.push("-b:v".into());
+                    args.push(format!("{}k", vbitrate));
+                    args.push("-maxrate".into());
+                    args.push(format!("{}k", vbitrate));
+                    args.push("-bufsize".into());
+                    args.push(format!("{}k", vbitrate * 2));
+                } else {
+                    args.push("-crf".into());
+                    args.push((crf + 2).to_string());
+                }
+            }
+            "mpeg2video" => {
+                args.push("-pix_fmt".into());
+                args.push("yuv420p".into());
+                args.push("-flags".into());
+                args.push("+ilme+ildct".into());
+                if target_mode {
+                    args.push("-b:v".into());
+                    args.push(format!("{}k", vbitrate));
+                    args.push("-maxrate".into());
+                    args.push(format!("{}k", vbitrate));
+                    args.push("-bufsize".into());
+                    args.push(format!("{}k", vbitrate * 2));
+                } else {
+                    let q = if quality.contains("highest") {
+                        2
+                    } else if quality.contains("medium") {
+                        5
+                    } else if quality.contains("low") {
+                        8
+                    } else {
+                        3
+                    };
+                    args.push("-qscale:v".into());
+                    args.push(q.to_string());
+                }
+            }
+            "prores_ks" => {
+                args.push("-profile:v".into());
+                if quality.contains("medium") {
+                    args.push("2".into());
+                } else if quality.contains("low") {
+                    args.push("1".into());
+                } else {
+                    args.push("3".into());
+                }
+            }
+            "dnxhd" => {
+                args.push("-profile:v".into());
+                if quality.contains("medium") {
+                    args.push("dnxhr_sq".into());
+                } else if quality.contains("low") {
+                    args.push("dnxhr_lb".into());
+                } else {
+                    args.push("dnxhr_hq".into());
+                }
+            }
+            "libvpx-vp9" => {
+                args.push("-b:v".into());
+                if target_mode {
+                    args.push(format!("{}k", vbitrate));
+                } else {
+                    args.push("0".into());
+                    args.push("-crf".into());
+                    args.push(crf.to_string());
+                }
+                args.push("-cpu-used".into());
+                args.push(if quality.contains("highest") { "2".into() } else { "4".into() });
+            }
+            "libaom-av1" => {
+                if target_mode {
+                    args.push("-b:v".into());
+                    args.push(format!("{}k", vbitrate));
+                } else {
+                    args.push("-crf".into());
+                    args.push(crf.to_string());
+                    args.push("-b:v".into());
+                    args.push("0".into());
+                }
+                args.push("-cpu-used".into());
+                args.push("6".into());
+            }
+            "mpeg4" => {
+                if target_mode {
+                    args.push("-b:v".into());
+                    args.push(format!("{}k", vbitrate));
+                } else {
+                    let q = if quality.contains("highest") { 2 } else if quality.contains("medium") { 5 } else if quality.contains("low") { 8 } else { 3 };
+                    args.push("-qscale:v".into());
+                    args.push(q.to_string());
+                }
+            }
+            "gif" => {
+                args.push("-loop".into());
+                args.push("0".into());
+            }
+            _ => {}
+        }
+
+        if pass == 1 || pass == 2 {
+            args.push("-pass".into());
+            args.push(pass.to_string());
+            args.push("-passlogfile".into());
+            args.push(passlog.to_string());
+        }
+        if pass != 1
+            && !stream_copy
+            && job.split_seconds <= 0.0
+            && (is_ts_format(&job.format) || fmt.contains("uhd"))
+        {
+            // Blu-ray transport streams want these settings. (When
+            // splitting, the segment muxer wraps the same format below.)
+            args.push("-f".into());
+            args.push("mpegts".into());
+        }
+    } else {
+        args.push("-vn".into());
+    }
+
+    if want_audio {
+        let encoder = if stream_copy {
+            "copy"
+        } else {
+            audio_encoder_for_codec(&job.audio_codec)
+        };
+        args.push("-c:a".into());
+        args.push(encoder.into());
+        if encoder != "copy" {
+            if is_atmos_joc_codec(&job.audio_codec) {
+                // Dolby Atmos streaming: E-AC-3 JOC carries the bed channels
+                // plus height objects, so name the full layout (e.g. 5.1.4)
+                // and use the standard Atmos streaming bitrate/rate.
+                if let Some(layout) = atmos_layout(&job.audio_channels) {
+                    args.push("-channel_layout".into());
+                    args.push(layout.into());
+                } else {
+                    args.push("-ac".into());
+                    args.push(channel_count(&job.audio_channels).to_string());
+                }
+                args.push("-ar".into());
+                args.push("48000".into());
+                let abr = if job.audio_bitrate_kbps > 0 {
+                    job.audio_bitrate_kbps.min(768)
+                } else {
+                    768
+                };
+                args.push("-b:a".into());
+                args.push(format!("{}k", abr));
+            } else {
+                let mut channels = channel_count(&job.audio_channels);
+                if encoder == "libmp3lame" && channels > 2 {
+                    channels = 2;
+                }
+                if encoder == "ac3" && channels > 6 {
+                    channels = 6;
+                }
+                if channels > 0 {
+                    args.push("-ac".into());
+                    args.push(channels.to_string());
+                }
+                let mut rate = job.audio_sample_rate;
+                if fmt.contains("dvd") {
+                    rate = 48000; // DVD sound is 48 kHz
+                }
+                if rate > 0 {
+                    args.push("-ar".into());
+                    args.push(rate.to_string());
+                }
+                if !audio_is_lossless(&job.audio_codec) && job.audio_bitrate_kbps > 0 {
+                    // Disc spec audio ceilings (e.g. DVD AC-3 at 448 kbps).
+                    let acap = disc_audio_bitrate_cap(&job.format, &job.audio_codec);
+                    let abr = if acap > 0 {
+                        job.audio_bitrate_kbps.min(acap)
+                    } else {
+                        job.audio_bitrate_kbps
+                    };
+                    args.push("-b:a".into());
+                    args.push(format!("{}k", abr));
+                }
+            }
+            if encoder == "flac" {
+                args.push("-compression_level".into());
+                args.push(if job.quality.to_lowercase().contains("highest") { "8".into() } else { "5".into() });
+            }
+        }
+    } else if !audio_only {
+        args.push("-an".into());
+    }
+
+    if pass == 1 {
+        args.push("-f".into());
+        args.push("null".into());
+        args.push("NUL".into());
+    } else if job.split_seconds > 0.0 {
+        // Split encode: the segment muxer writes a numbered part every
+        // segment_time seconds (output is a %03d pattern), each part a
+        // complete file that can be authored onto its own disc.
+        let secs = job.split_seconds;
+        let secs_s = if (secs - secs.round()).abs() < 0.01 {
+            format!("{}", secs.round() as u64)
+        } else {
+            format!("{:.1}", secs)
+        };
+        let seg_fmt = if output.to_lowercase().ends_with(".m2ts")
+            || output.to_lowercase().ends_with(".mts")
+            || output.to_lowercase().ends_with(".ts")
+        {
+            "mpegts"
+        } else if output.to_lowercase().ends_with(".mpg") {
+            "mpeg"
+        } else if output.to_lowercase().ends_with(".mkv") {
+            "matroska"
+        } else {
+            "mp4"
+        };
+        args.push("-f".into());
+        args.push("segment".into());
+        args.push("-segment_time".into());
+        args.push(secs_s);
+        args.push("-reset_timestamps".into());
+        args.push("1".into());
+        args.push("-segment_format".into());
+        args.push(seg_fmt.into());
+        args.push(output.to_string());
+    } else {
+        // MP4/MOV get their index up front so the file streams nicely;
+        // a real re-encode at 4K also has a quite different size.
+        let out_l = output.to_lowercase();
+        if out_l.ends_with(".mp4") || out_l.ends_with(".mov") || out_l.ends_with(".m4a") {
+            args.push("-movflags".into());
+            args.push("+faststart".into());
+        }
+        args.push(output.to_string());
+    }
+    args
+}
+
+fn run_ffmpeg_pass(exe: &str, args: &[String], total_secs: f32, offset: f32, scale: f32, tx: &mpsc::Sender<EncodeMsg>) -> bool {
+    let mut child = match Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if let Some(pos) = line.find("time=") {
+                let rest = &line[pos + 5..];
+                let token = rest.split_whitespace().next().unwrap_or("");
+                if let Some(secs) = parse_ffmpeg_time(token) {
+                    if total_secs > 0.0 {
+                        let p = (offset + scale * (secs / total_secs)).clamp(0.0, 1.0);
+                        if tx.send(EncodeMsg::Progress(p)).is_err() {
+                            let _ = child.kill();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+/// One ffmpeg encode of `job` to `out_path` (honouring two-pass quality
+/// and splitting), reporting progress into the [offset, offset+scale]
+/// slice of the overall job.
+fn run_one_encode(
+    job: &Job,
+    out_path: &str,
+    ffmpeg_exe: &str,
+    total_secs: f32,
+    offset: f32,
+    scale: f32,
+    tx: &mpsc::Sender<EncodeMsg>,
+) -> bool {
+    let encoder = video_encoder_for_format(&job.format);
+    let two_pass_capable = matches!(encoder, "libx264" | "libx265" | "mpeg2video" | "libvpx-vp9" | "libaom-av1" | "mpeg4");
+    let two_pass = job.quality.to_lowercase().contains("2-pass")
+        && two_pass_capable
+        && job.export_video
+        && !is_audio_only_format(&job.format)
+        && !is_image_sequence_format(&job.format);
+    if two_pass {
+        let base = out_path.replace("%03d", "").trim_end_matches('.').to_string();
+        let passlog = format!("{}.passlog", base);
+        let args1 = build_ffmpeg_args(job, out_path, 1, &passlog);
+        if run_ffmpeg_pass(ffmpeg_exe, &args1, total_secs, offset, scale * 0.5, tx) {
+            let args2 = build_ffmpeg_args(job, out_path, 2, &passlog);
+            run_ffmpeg_pass(ffmpeg_exe, &args2, total_secs, offset + scale * 0.5, scale * 0.5, tx)
+        } else {
+            false
+        }
+    } else {
+        let args = build_ffmpeg_args(job, out_path, 0, "");
+        run_ffmpeg_pass(ffmpeg_exe, &args, total_secs, offset, scale, tx)
+    }
+}
+
+fn run_ffmpeg_encode(job: Job, tx: mpsc::Sender<EncodeMsg>, ffmpeg_exe: &str, ffprobe_exe: &str) {
+    let src = job.source.clone();
+    let dst = job.output.clone();
+    // Total duration via ffprobe when available, else the built-in MP4
+    // box reader (progress reporting only; the encode itself is ffmpeg's).
+    let mut total_secs: f32 = 0.0;
+    if !ffprobe_exe.is_empty() {
+        if let Ok(out) = Command::new(ffprobe_exe)
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", &src])
+            .output()
+        {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                total_secs = s.trim().parse::<f32>().unwrap_or(0.0);
+            }
+        }
+    }
+    if total_secs <= 0.0 {
+        total_secs = probe_mp4(Path::new(&src)).duration_secs;
+    }
+    if let Some(parent) = Path::new(&dst).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut job = job;
+    // Splitting: work out the segment length now that the duration (and
+    // so the disc-fit/equal-parts maths) is known.
+    job.split_seconds = split_seconds_for(&job, total_secs);
+    let authoring = !job.authoring_export.trim().is_empty()
+        && !job.authoring_export.to_lowercase().contains("none")
+        && job.export_video
+        && job.export_audio
+        && !is_audio_only_format(&job.format)
+        && !is_image_sequence_format(&job.format);
+    let ok = if authoring {
+        // Encore / DiscCraft export: a video-only file and an audio-only
+        // file with matching names (each split into numbered parts at
+        // the same cuts when splitting is on), plus a notes sheet.
+        let mut vjob = job.clone();
+        vjob.export_audio = false;
+        vjob.output = authoring_video_path(&job.output, &job.format);
+        let vout = if job.split_seconds > 0.0 {
+            split_output_pattern(&vjob.output)
+        } else {
+            sequence_output_path(&vjob.output, &vjob.format)
+        };
+        let vok = run_one_encode(&vjob, &vout, ffmpeg_exe, total_secs, 0.0, 0.5, &tx);
+        let mut ajob = job.clone();
+        ajob.export_video = false;
+        ajob.output = authoring_audio_path(&job.output, &job.audio_codec);
+        let aout = if job.split_seconds > 0.0 {
+            split_output_pattern(&ajob.output)
+        } else {
+            ajob.output.clone()
+        };
+        let aok = vok && run_one_encode(&ajob, &aout, ffmpeg_exe, total_secs, 0.5, 0.5, &tx);
+        if aok {
+            let manifest_path = authoring_path(&job.output, "authoring", "txt");
+            let _ = std::fs::write(&manifest_path, authoring_manifest_text(&job, total_secs));
+        }
+        vok && aok
+    } else {
+        let out_path = if job.split_seconds > 0.0 {
+            split_output_pattern(&sequence_output_path(&dst, &job.format))
+        } else {
+            sequence_output_path(&dst, &job.format)
+        };
+        run_one_encode(&job, &out_path, ffmpeg_exe, total_secs, 0.0, 1.0, &tx)
+    };
+    let _ = tx.send(EncodeMsg::Finished(ok));
+}
+
+// ---------- splitter / muxer (stream-copy tools for existing files) ----------
+//
+// These tools never re-encode: picture and sound are copied as they
+// are, so splitting a 2-hour MTS or joining its parts back together
+// takes seconds and loses nothing. For plain transport-stream files
+// (.mts/.m2ts/.ts) splitting and joining even work without ffmpeg, by
+// copying whole TS packets (188 bytes for .mts/.ts, 192 for .m2ts).
+
+/// One track inside a media file, as listed by ffprobe/ffmpeg for the
+/// Demux mode and the tsMuxer-style input list: picture, sound or
+/// subtitles, with a tick for "include it", its own delay in
+/// milliseconds (tsMuxer shifts each track separately) and an editable
+/// language tag written into the muxed file.
+#[derive(Clone, Debug)]
+struct MediaStream {
+    index: u32,
+    kind: String, // "video" | "audio" | "subtitle"
+    codec: String,
+    width: u32,
+    height: u32,
+    channels: u32,
+    language: String,
+    selected: bool,
+    delay_ms: i64,
+}
+
+/// One file in the tsMuxer-style input list, with the tracks found inside.
+#[derive(Clone, Debug, Default)]
+struct MuxInput {
+    path: String,
+    streams: Vec<MediaStream>,
+    duration_secs: f32,
+    size_bytes: u64,
+    error: String,
+}
+
+#[derive(Clone, Debug)]
+struct SplitterJob {
+    mode: String, // "mux" | "split" | "join" | "combine" | "demux"
+    source: String,
+    audio: String,
+    subtitle: String,
+    files: Vec<String>,
+    output: String,
+    split_by: String, // "none" | "time" | "parts" | "size"
+    segment_secs: f32,
+    parts: u32,
+    size_mb: u32,
+    streams: Vec<MediaStream>,
+    mux_inputs: Vec<MuxInput>,
+    chapters: String,
+}
+
+fn path_ext_lower(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_ts_path(path: &str) -> bool {
+    matches!(path_ext_lower(path).as_str(), "mts" | "m2ts" | "ts")
+}
+
+/// Bytes per transport-stream packet: 192 in Blu-ray .m2ts files
+/// (188 bytes of TS plus a 4-byte arrival timestamp), 188 elsewhere.
+fn ts_packet_size(path: &str) -> u64 {
+    if path_ext_lower(path) == "m2ts" {
+        192
+    } else {
+        188
+    }
+}
+
+fn ts_align_up(n: u64, packet: u64) -> u64 {
+    if packet == 0 {
+        n
+    } else {
+        ((n + packet - 1) / packet) * packet
+    }
+}
+
+/// Inner container format for the ffmpeg segment muxer, by extension.
+fn container_segment_format(path: &str) -> Option<&'static str> {
+    match path_ext_lower(path).as_str() {
+        "mts" | "m2ts" | "ts" => Some("mpegts"),
+        "mkv" => Some("matroska"),
+        "mpg" | "mpeg" => Some("mpeg"),
+        "mp4" | "mov" | "m4v" => Some("mp4"),
+        "avi" => Some("avi"),
+        "webm" => Some("webm"),
+        _ => None,
+    }
+}
+
+/// "1:23:45" (hours only when there are any).
+fn fmt_clock(secs: f32) -> String {
+    let s = secs.max(0.0) as u32;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// Suggested output name for the first muxed input: same folder, `_muxed`
+/// added, container chosen from the source ending.
+fn mux_output_suggestion(first: &str) -> String {
+    let p = Path::new(first);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_string());
+    let ext = match path_ext_lower(first).as_str() {
+        "m2ts" | "mts" | "ts" => "m2ts",
+        "mp4" | "mov" | "m4v" => "mp4",
+        _ => "mkv",
+    };
+    let name = format!("{}_muxed.{}", stem, ext);
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().to_string()
+        }
+        _ => name,
+    }
+}
+
+fn fmt_secs(secs: f32) -> String {
+    if (secs - secs.round()).abs() < 0.01 {
+        format!("{}", secs.round() as u64)
+    } else {
+        let s = format!("{:.2}", secs);
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        s.to_string()
+    }
+}
+
+/// ffmpeg args to split a file by stream copy into numbered parts
+/// (`Holiday_%03d.mts` -> Holiday_000.mts, Holiday_001.mts, ...).
+fn build_split_copy_args(source: &str, pattern: &str, segment_secs: f32) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        source.into(),
+        "-c".into(),
+        "copy".into(),
+        "-f".into(),
+        "segment".into(),
+        "-segment_time".into(),
+        fmt_secs(segment_secs),
+        "-reset_timestamps".into(),
+        "1".into(),
+    ];
+    if let Some(fmt) = container_segment_format(pattern) {
+        args.push("-segment_format".into());
+        args.push(fmt.into());
+    }
+    args.push(pattern.into());
+    args
+}
+
+/// One `file '...'` line of an ffmpeg concat-demuxer list, with single
+/// quotes in the path escaped the way the demuxer expects.
+fn concat_list_line(path: &str) -> String {
+    format!("file '{}'\n", path.replace('\'', "'\\''"))
+}
+
+fn concat_list_text(files: &[String]) -> String {
+    files.iter().map(|f| concat_list_line(f)).collect()
+}
+
+/// ffmpeg args to mux (join) the listed parts, by stream copy, into
+/// one file.
+fn build_join_copy_args(list_file: &str, output: &str) -> Vec<String> {
+    vec![
+        "-y".into(),
+        "-nostdin".into(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        list_file.into(),
+        "-c".into(),
+        "copy".into(),
+        output.into(),
+    ]
+}
+
+/// ffmpeg args to mux a separate video file and sound file into one
+/// container file, by stream copy (also how a remux would be written).
+fn build_combine_copy_args(video: &str, audio: &str, output: &str) -> Vec<String> {
+    build_combine_copy_args_with_subtitle(video, audio, "", output)
+}
+
+/// Like `build_combine_copy_args`, plus an optional subtitle file (a
+/// .sup/.srt/.ass track), the way a tsMuxer-style combine takes picture,
+/// sound and subtitles and puts them into one file.
+fn build_combine_copy_args_with_subtitle(
+    video: &str,
+    audio: &str,
+    subtitle: &str,
+    output: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        "-nostdin".into(),
+        "-i".into(),
+        video.into(),
+        "-i".into(),
+        audio.into(),
+    ];
+    if !subtitle.trim().is_empty() {
+        args.push("-i".into());
+        args.push(subtitle.trim().into());
+    }
+    args.push("-map".into());
+    args.push("0:v:0".into());
+    args.push("-map".into());
+    args.push("1:a:0".into());
+    if !subtitle.trim().is_empty() {
+        args.push("-map".into());
+        args.push("2:s:0".into());
+    }
+    args.push("-c".into());
+    args.push("copy".into());
+    let out_l = output.to_lowercase();
+    if out_l.ends_with(".mp4") || out_l.ends_with(".mov") {
+        args.push("-movflags".into());
+        args.push("+faststart".into());
+    }
+    args.push(output.into());
+    args
+}
+
+/// ffmpeg args shared by the tsMuxer-style mux modes: every ticked track
+/// is copied into one output. Tracks that live in the same file but have
+/// different delays open that file once per delay, so each track keeps its
+/// own delay (ffmpeg's -itsoffset works per input). Delays are normalised
+/// so the earliest track starts at zero: a negative delay then shifts the
+/// other tracks later instead of producing timestamps some muxers drop,
+/// and the relative sync is unchanged.
+fn build_mux_core(inputs: &[MuxInput], chapters: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["-y".into(), "-nostdin".into()];
+    // (input occurrence, absolute stream index, kind, language)
+    let mut maps: Vec<(usize, u32, String, String)> = Vec::new();
+    let mut occurrences: Vec<(String, i64)> = Vec::new();
+    for input in inputs {
+        for st in input.streams.iter().filter(|s| s.selected) {
+            let occ = match occurrences
+                .iter()
+                .position(|(p, d)| p == &input.path && *d == st.delay_ms)
+            {
+                Some(i) => i,
+                None => {
+                    occurrences.push((input.path.clone(), st.delay_ms));
+                    occurrences.len() - 1
+                }
+            };
+            maps.push((occ, st.index, st.kind.clone(), st.language.clone()));
+        }
+    }
+    let min_delay = occurrences.iter().map(|(_, d)| *d).min().unwrap_or(0);
+    for (path, delay) in &occurrences {
+        let shift = (*delay - min_delay) as f64 / 1000.0;
+        if shift > 0.0 {
+            args.push("-itsoffset".into());
+            args.push(format!("{:.3}", shift));
+        }
+        args.push("-i".into());
+        args.push(path.clone());
+    }
+    if !chapters.trim().is_empty() {
+        args.push("-i".into());
+        args.push(chapters.trim().into());
+        args.push("-map_chapters".into());
+        args.push(occurrences.len().to_string());
+    }
+    for (occ, idx, _, _) in &maps {
+        args.push("-map".into());
+        args.push(format!("{}:{}", occ, idx));
+    }
+    args.push("-c".into());
+    args.push("copy".into());
+    // Language tags for the output tracks, in mapping order.
+    let (mut v, mut a, mut s) = (0usize, 0usize, 0usize);
+    for (_, _, kind, lang) in &maps {
+        let (short, n) = match kind.as_str() {
+            "video" => {
+                let n = v;
+                v += 1;
+                ("v", n)
+            }
+            "audio" => {
+                let n = a;
+                a += 1;
+                ("a", n)
+            }
+            "subtitle" => {
+                let n = s;
+                s += 1;
+                ("s", n)
+            }
+            _ => continue,
+        };
+        let lang = lang.trim();
+        if !lang.is_empty() && lang != "und" {
+            args.push(format!("-metadata:s:{}:{}", short, n));
+            args.push(format!("language={}", lang));
+        }
+    }
+    args
+}
+
+fn mp4_like_output(output: &str) -> bool {
+    matches!(path_ext_lower(output).as_str(), "mp4" | "mov" | "m4v")
+}
+
+/// ffmpeg args for one muxed output file (tsMuxer's Mux button).
+fn build_mux_args(inputs: &[MuxInput], chapters: &str, output: &str) -> Vec<String> {
+    let mut args = build_mux_core(inputs, chapters);
+    if mp4_like_output(output) {
+        args.push("-movflags".into());
+        args.push("+faststart".into());
+    }
+    args.push(output.into());
+    args
+}
+
+/// ffmpeg args for a muxed output cut into numbered parts (tsMuxer's
+/// splitting), written through the segment muxer.
+fn build_mux_segment_args(
+    inputs: &[MuxInput],
+    chapters: &str,
+    pattern: &str,
+    segment_secs: f32,
+) -> Vec<String> {
+    let mut args = build_mux_core(inputs, chapters);
+    args.push("-f".into());
+    args.push("segment".into());
+    args.push("-segment_time".into());
+    args.push(fmt_secs(segment_secs));
+    args.push("-reset_timestamps".into());
+    args.push("1".into());
+    if let Some(fmt) = container_segment_format(pattern) {
+        args.push("-segment_format".into());
+        args.push(fmt.into());
+    }
+    args.push(pattern.into());
+    args
+}
+
+/// Turn a tsMuxer/OGM-style chapter list into ffmpeg's metadata text.
+/// Handles `CHAPTER01=00:00:00.000` + `CHAPTER01NAME=Intro` pairs; a file
+/// that is already ffmetadata is kept as it is. `total_secs` ends the last
+/// chapter (60 s when the length is unknown).
+fn chapter_metadata_text(text: &str, total_secs: f32) -> Option<String> {
+    if text.trim_start().starts_with(";FFMETADATA1") {
+        return Some(text.to_string());
+    }
+    let mut starts: Vec<(f64, String)> = Vec::new();
+    let mut current: Option<(f64, String)> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("CHAPTER") else {
+            continue;
+        };
+        let Some((num, value)) = rest.split_once('=') else {
+            continue;
+        };
+        if num.ends_with("NAME") {
+            if let Some((t, _)) = current.take() {
+                current = Some((t, value.trim().to_string()));
+            }
+        } else if let Some(t) = parse_hhmmss(value.trim()) {
+            if let Some(cur) = current.take() {
+                starts.push(cur);
+            }
+            current = Some((t, String::new()));
+        }
+    }
+    if let Some(cur) = current {
+        starts.push(cur);
+    }
+    if starts.is_empty() {
+        return None;
+    }
+    let total = if total_secs > 0.0 {
+        total_secs as f64
+    } else {
+        starts.last().unwrap().0 + 60.0
+    };
+    let mut out = String::from(";FFMETADATA1\n");
+    for (i, (start, title)) in starts.iter().enumerate() {
+        let end = starts
+            .get(i + 1)
+            .map(|(s, _)| *s)
+            .unwrap_or(total.max(start + 1.0));
+        out.push_str("[CHAPTER]\nTIMEBASE=1/1000\n");
+        out.push_str(&format!(
+            "START={}\nEND={}\n",
+            (*start * 1000.0) as i64,
+            (end * 1000.0) as i64
+        ));
+        if !title.is_empty() {
+            out.push_str(&format!("title={}\n", title));
+        }
+    }
+    Some(out)
+}
+
+/// Seconds from "HH:MM:SS.mmm" (or "MM:SS").
+fn parse_hhmmss(s: &str) -> Option<f64> {
+    let mut parts = s.split(':');
+    let first: f64 = parts.next()?.trim().parse().ok()?;
+    let second: f64 = parts.next()?.trim().parse().ok()?;
+    match parts.next() {
+        Some(third) => Some(first * 3600.0 + second * 60.0 + third.trim().parse::<f64>().ok()?),
+        None => Some(first * 60.0 + second),
+    }
+}
+
+/// Usual elementary-stream ending and ffmpeg muxer for one copied stream.
+/// Codecs without a raw muxer go into a small Matroska file instead, which
+/// holds almost anything (`.mka` for sound, `.mkv` otherwise).
+fn elementary_stream_format(kind: &str, codec: &str) -> (&'static str, Option<&'static str>) {
+    match (kind, codec) {
+        ("video", "h264") => ("h264", Some("h264")),
+        ("video", "hevc") => ("h265", Some("hevc")),
+        ("video", "mpeg2video") => ("m2v", Some("mpeg2video")),
+        ("video", "mpeg1video") => ("m1v", Some("mpeg1video")),
+        ("video", "mpeg4") => ("m4v", Some("m4v")),
+        ("video", "vc1") => ("vc1", Some("vc1")),
+        ("audio", "ac3") => ("ac3", Some("ac3")),
+        ("audio", "eac3") => ("eac3", Some("eac3")),
+        ("audio", "aac") => ("aac", Some("adts")),
+        ("audio", "mp3") => ("mp3", Some("mp3")),
+        ("audio", "mp2") => ("mp2", Some("mp2")),
+        ("audio", "dts") => ("dts", Some("dts")),
+        ("audio", "truehd") => ("thd", Some("truehd")),
+        ("audio", "flac") => ("flac", Some("flac")),
+        ("audio", "opus") => ("opus", Some("ogg")),
+        ("audio", "vorbis") => ("ogg", Some("ogg")),
+        ("audio", c) if c.starts_with("pcm_") => ("wav", Some("wav")),
+        ("subtitle", "subrip") => ("srt", Some("srt")),
+        ("subtitle", "ass") | ("subtitle", "ssa") => ("ass", Some("ass")),
+        ("subtitle", "hdmv_pgs_subtitle") => ("sup", Some("sup")),
+        _ => {
+            if kind == "audio" {
+                ("mka", None)
+            } else {
+                ("mkv", None)
+            }
+        }
+    }
+}
+
+/// Folder that extracted streams go into: the chosen one, or the source
+/// file's own folder when none was typed.
+fn demux_output_dir(source: &str, out_dir: &str) -> PathBuf {
+    let typed = out_dir.trim();
+    if !typed.is_empty() {
+        return PathBuf::from(typed);
+    }
+    Path::new(source)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// One file name per stream (empty for streams that are not ticked):
+/// `Film_video.h264`, `Film_audio_1.ac3`, `Film_audio_2.ac3`,
+/// `Film_subtitle_1.sup`, ... Numbering restarts for each kind so the
+/// names stay short and in order.
+fn demux_output_paths(source: &str, out_dir: &str, streams: &[MediaStream]) -> Vec<String> {
+    let stem = Path::new(source)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_string());
+    let dir = demux_output_dir(source, out_dir);
+    let mut video_n = 0;
+    let mut audio_n = 0;
+    let mut sub_n = 0;
+    let mut paths = Vec::new();
+    for st in streams {
+        if !st.selected {
+            paths.push(String::new());
+            continue;
+        }
+        let label = match st.kind.as_str() {
+            "video" => {
+                video_n += 1;
+                if video_n == 1 {
+                    "video".to_string()
+                } else {
+                    format!("video_{}", video_n)
+                }
+            }
+            "audio" => {
+                audio_n += 1;
+                format!("audio_{}", audio_n)
+            }
+            "subtitle" => {
+                sub_n += 1;
+                format!("subtitle_{}", sub_n)
+            }
+            _ => format!("stream_{}", paths.len() + 1),
+        };
+        let (ext, _) = elementary_stream_format(&st.kind, &st.codec);
+        paths.push(
+            dir.join(format!("{}_{}.{}", stem, label, ext))
+                .to_string_lossy()
+                .to_string(),
+        );
+    }
+    paths
+}
+
+/// A short human line for one stream: "Video · h264 · 1920x1080",
+/// "Audio · ac3 · 5.1 · eng".
+fn media_stream_label(st: &MediaStream) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match st.kind.as_str() {
+        "video" => {
+            parts.push("Video".into());
+            parts.push(st.codec.clone());
+            if st.width > 0 && st.height > 0 {
+                parts.push(format!("{}x{}", st.width, st.height));
+            }
+        }
+        "audio" => {
+            parts.push("Audio".into());
+            parts.push(st.codec.clone());
+            let layout = match st.channels {
+                1 => "mono",
+                2 => "stereo",
+                6 => "5.1",
+                8 => "7.1",
+                _ => "",
+            };
+            if !layout.is_empty() {
+                parts.push(layout.into());
+            }
+            if !st.language.is_empty() && st.language != "und" {
+                parts.push(st.language.clone());
+            }
+        }
+        "subtitle" => {
+            parts.push("Subtitles".into());
+            parts.push(st.codec.clone());
+            if !st.language.is_empty() && st.language != "und" {
+                parts.push(st.language.clone());
+            }
+        }
+        _ => parts.push(st.codec.clone()),
+    }
+    parts.join(" · ")
+}
+
+/// Parse `ffprobe -of flat` output (key=value lines such as
+/// `streams.stream.0.codec_type="video"`) into streams, in file order.
+fn parse_streams_flat(text: &str) -> Vec<MediaStream> {
+    let mut map: std::collections::BTreeMap<u32, MediaStream> = Default::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(rest) = key.strip_prefix("streams.stream.") else {
+            continue;
+        };
+        let Some((n, field)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(index) = n.parse::<u32>() else {
+            continue;
+        };
+        let entry = map.entry(index).or_insert_with(|| MediaStream {
+            index,
+            kind: String::new(),
+            codec: String::new(),
+            width: 0,
+            height: 0,
+            channels: 0,
+            language: String::new(),
+            selected: true,
+            delay_ms: 0,
+        });
+        let v = value.trim().trim_matches('"').to_string();
+        match field {
+            "codec_type" => entry.kind = v,
+            "codec_name" => entry.codec = v,
+            "width" => entry.width = v.parse().unwrap_or(0),
+            "height" => entry.height = v.parse().unwrap_or(0),
+            "channels" => entry.channels = v.parse().unwrap_or(0),
+            "tags.language" => entry.language = v,
+            _ => {}
+        }
+    }
+    map.into_values()
+        .filter(|s| matches!(s.kind.as_str(), "video" | "audio" | "subtitle"))
+        .collect()
+}
+
+/// Fallback stream list from `ffmpeg -i file` output, for computers
+/// without ffprobe. Lines look like:
+/// `Stream #0:1(eng): Audio: ac3 (...), 48000 Hz, 5.1(side), fltp, 448 kb/s`
+fn parse_streams_ffmpeg(text: &str) -> Vec<MediaStream> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("Stream #") else {
+            continue;
+        };
+        let Some((idx_part, tail)) = rest.split_once(": ") else {
+            continue;
+        };
+        let idx_str = idx_part.split(['(', '[']).next().unwrap_or("");
+        let Some(idx) = idx_str.split(':').nth(1) else {
+            continue;
+        };
+        let Ok(index) = idx.parse::<u32>() else {
+            continue;
+        };
+        let language = idx_part
+            .split_once('(')
+            .and_then(|(_, l)| l.split(')').next())
+            .unwrap_or("")
+            .to_string();
+        let (kind, after) = if let Some(a) = tail.strip_prefix("Video: ") {
+            ("video", a)
+        } else if let Some(a) = tail.strip_prefix("Audio: ") {
+            ("audio", a)
+        } else if let Some(a) = tail.strip_prefix("Subtitle: ") {
+            ("subtitle", a)
+        } else {
+            continue;
+        };
+        let codec = after
+            .split([' ', ','])
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let mut width = 0;
+        let mut height = 0;
+        let mut channels = 0;
+        for token in after.split([',', ' ']) {
+            let t = token.trim();
+            if let Some((w, h)) = t.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) {
+                    width = w;
+                    height = h;
+                }
+            }
+            match t {
+                "mono" => channels = 1,
+                "stereo" => channels = 2,
+                "5.1" | "5.1(side)" => channels = 6,
+                "7.1" => channels = 8,
+                _ => {}
+            }
+        }
+        out.push(MediaStream {
+            index,
+            kind: kind.into(),
+            codec,
+            width,
+            height,
+            channels,
+            language,
+            selected: true,
+            delay_ms: 0,
+        });
+    }
+    out
+}
+
+/// List the picture, sound and subtitle streams inside a file, using
+/// ffprobe when present and ffmpeg's own listing otherwise.
+fn probe_streams(
+    path: &str,
+    ffprobe_exe: &str,
+    ffmpeg_exe: &str,
+) -> Result<Vec<MediaStream>, String> {
+    if !Path::new(path).is_file() {
+        return Err(format!("That file was not found: {}", path));
+    }
+    if !ffprobe_exe.is_empty() {
+        let out = Command::new(ffprobe_exe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=index,codec_type,codec_name,width,height,channels:stream_tags=language",
+                "-of",
+                "flat",
+                path,
+            ])
+            .output()
+            .map_err(|e| format!("Could not read the file's streams: {}", e))?;
+        let streams = parse_streams_flat(&String::from_utf8_lossy(&out.stdout));
+        if streams.is_empty() {
+            return Err(
+                "No picture, sound or subtitle streams were found in that file.".into(),
+            );
+        }
+        return Ok(streams);
+    }
+    if !ffmpeg_exe.is_empty() {
+        let out = Command::new(ffmpeg_exe)
+            .args(["-hide_banner", "-i", path])
+            .output()
+            .map_err(|e| format!("Could not read the file's streams: {}", e))?;
+        let streams = parse_streams_ffmpeg(&String::from_utf8_lossy(&out.stderr));
+        if streams.is_empty() {
+            return Err(
+                "No picture, sound or subtitle streams were found in that file.".into(),
+            );
+        }
+        return Ok(streams);
+    }
+    Err("Reading a file's streams needs ffmpeg or ffprobe, which were not found on this computer.".into())
+}
+
+/// Split a transport-stream file into numbered parts of at most
+/// `part_bytes` each (rounded up to whole TS packets, so every part
+/// still starts on a packet boundary and they join back exactly).
+/// Returns the part paths written.
+fn split_ts_file(source: &str, part_bytes: u64) -> Result<Vec<String>, String> {
+    let src = Path::new(source);
+    let total = std::fs::metadata(src)
+        .map(|m| m.len())
+        .map_err(|e| format!("Could not read {}: {}", source, e))?;
+    if total == 0 {
+        return Err(format!("{} is empty — there is nothing to split.", source));
+    }
+    let packet = ts_packet_size(source);
+    let chunk = ts_align_up(part_bytes.max(packet), packet);
+    let mut input = std::fs::File::open(src)
+        .map_err(|e| format!("Could not open {}: {}", source, e))?;
+    let mut parts: Vec<String> = Vec::new();
+    let mut n: u32 = 0;
+    loop {
+        let part_path = split_part_path(source, n);
+        let copied = {
+            // Reading through &input advances the file's cursor, so
+            // successive takes walk through the whole file in chunks.
+            let mut limited = (&input).take(chunk);
+            let mut out = std::fs::File::create(&part_path)
+                .map_err(|e| format!("Could not write {}: {}", part_path, e))?;
+            std::io::copy(&mut limited, &mut out)
+                .map_err(|e| format!("Could not write {}: {}", part_path, e))?
+        };
+        if copied == 0 {
+            let _ = std::fs::remove_file(&part_path);
+            break;
+        }
+        parts.push(part_path);
+        n += 1;
+        if copied < chunk {
+            break; // short final part: end of file reached
+        }
+    }
+    let _ = total;
+    Ok(parts)
+}
+
+/// Join files back together by plain copying (the exact inverse of
+/// `split_ts_file`). Works for transport-stream parts.
+fn join_files_binary(files: &[String], output: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(output).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create the output folder: {}", e))?;
+        }
+    }
+    let mut out = std::fs::File::create(output)
+        .map_err(|e| format!("Could not write {}: {}", output, e))?;
+    for f in files {
+        let mut input = std::fs::File::open(f)
+            .map_err(|e| format!("Could not read {}: {}", f, e))?;
+        std::io::copy(&mut input, &mut out)
+            .map_err(|e| format!("Could not write {}: {}", output, e))?;
+    }
+    Ok(())
+}
+
+/// All numbered parts for a split output like `Holiday.mts`
+/// (Holiday_000.mts, Holiday_001.mts, ...) in its folder, in order.
+fn collect_named_parts(base: &str) -> Vec<String> {
+    let p = Path::new(base);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    collect_numbered_parts(p.parent(), &stem, &ext)
+}
+
+fn collect_numbered_parts(dir: Option<&Path>, stem_prefix: &str, ext_lower: &str) -> Vec<String> {
+    let folder = match dir {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let prefix = format!("{}_", stem_prefix);
+    let mut found: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&folder) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let lower = name.to_lowercase();
+            if !lower.starts_with(&prefix.to_lowercase()) {
+                continue;
+            }
+            let rest = &name[prefix.len()..];
+            let (digits, file_ext) = match rest.rsplit_once('.') {
+                Some((d, e)) => (d, e.to_lowercase()),
+                None => continue,
+            };
+            if digits.len() >= 3
+                && digits.chars().all(|c| c.is_ascii_digit())
+                && file_ext == ext_lower
+            {
+                found.push(path.to_string_lossy().to_string());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Numbered parts like the given (first) part file: for
+/// `Holiday_000.mts` this finds Holiday_000.mts, Holiday_001.mts, ...
+fn find_numbered_parts(first: &str) -> Vec<String> {
+    let p = Path::new(first);
+    let stem_full = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    // Strip a trailing _<digits> part suffix, so any part of the set
+    // (first, middle, plain base name) finds the whole set.
+    let stem_prefix = match stem_full.rsplit_once('_') {
+        Some((head, tail))
+            if !head.is_empty()
+                && tail.len() >= 3
+                && tail.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            head.to_string()
+        }
+        _ => stem_full.clone(),
+    };
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut parts = collect_numbered_parts(p.parent(), &stem_prefix, &ext);
+    if parts.is_empty() && Path::new(first).is_file() {
+        parts.push(first.to_string());
+    }
+    if !parts.iter().any(|x| x == first) && Path::new(first).is_file() {
+        parts.insert(0, first.to_string());
+        parts.sort();
+    }
+    parts
+}
+
+/// Suggested joined-file name for a first part: `Holiday_000.mts` ->
+/// `Holiday_joined.mts`, `Holiday.mts` -> `Holiday_joined.mts`.
+fn joined_output_path(first: &str) -> String {
+    let p = Path::new(first);
+    let stem_full = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "joined".to_string());
+    let stem = match stem_full.rsplit_once('_') {
+        Some((head, tail))
+            if !head.is_empty()
+                && tail.len() >= 3
+                && tail.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            head.to_string()
+        }
+        _ => stem_full,
+    };
+    let ext = p
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let name = if ext.is_empty() {
+        format!("{}_joined", stem)
+    } else {
+        format!("{}_joined.{}", stem, ext)
+    };
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().to_string()
+        }
+        _ => name,
+    }
+}
+
+/// Segment length (seconds) that makes parts of about `part_bytes`
+/// from a file of `src_size` bytes lasting `duration_secs`.
+fn segment_secs_for_part_size(src_size: u64, duration_secs: f32, part_bytes: u64) -> f32 {
+    if src_size == 0 || duration_secs <= 0.0 || part_bytes == 0 {
+        return 0.0;
+    }
+    (part_bytes as f64 / src_size as f64 * duration_secs as f64) as f32
+}
+
+/// Duration of a file via ffprobe when available, else the built-in
+/// MP4 box reader (0 = unknown).
+fn probe_duration_secs(path: &str, ffprobe_exe: &str) -> f32 {
+    if !ffprobe_exe.is_empty() {
+        if let Ok(out) = Command::new(ffprobe_exe)
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
+            .output()
+        {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                let d: f32 = s.trim().parse().unwrap_or(0.0);
+                if d > 0.0 {
+                    return d;
+                }
+            }
+        }
+    }
+    probe_mp4(Path::new(path)).duration_secs
+}
+
+/// Run one ffmpeg tool pass, reporting SplitMsg progress from the
+/// `time=` lines ffmpeg writes. Returns whether ffmpeg succeeded.
+fn run_tool_pass(exe: &str, args: &[String], total_secs: f32, tx: &mpsc::Sender<SplitMsg>) -> bool {
+    let mut child = match Command::new(exe).args(args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    if let Some(stderr) = child.stderr.take() {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            if let Some(pos) = line.find("time=") {
+                let rest = &line[pos + 5..];
+                let token = rest.split_whitespace().next().unwrap_or("");
+                if let Some(secs) = parse_ffmpeg_time(token) {
+                    if total_secs > 0.0 {
+                        let p = (secs / total_secs).clamp(0.0, 1.0);
+                        if tx.send(SplitMsg::Progress(p)).is_err() {
+                            let _ = child.kill();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+fn make_output_parent(output: &str) {
+    if let Some(parent) = Path::new(output).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+}
+
+/// Run one Splitter/Muxer job in a background thread (stream copy).
+fn run_splitter_job(job: SplitterJob, ffmpeg_exe: String, ffprobe_exe: String, tx: mpsc::Sender<SplitMsg>) {
+    let _ = tx.send(SplitMsg::Progress(0.02));
+    let done = |ok: bool, msg: String| {
+        let _ = tx.send(SplitMsg::Done(ok, msg));
+    };
+    match job.mode.as_str() {
+        "mux" => {
+            if ffmpeg_exe.is_empty() {
+                done(
+                    false,
+                    "Muxing tracks into one file needs ffmpeg, which was not found on this computer. Install ffmpeg, or use the queue with Stream Copy quality to remux a single file.".into(),
+                );
+                return;
+            }
+            if job.mux_inputs.is_empty() {
+                done(false, "Add at least one file to the input list.".into());
+                return;
+            }
+            let selected: usize = job
+                .mux_inputs
+                .iter()
+                .map(|i| i.streams.iter().filter(|s| s.selected).count())
+                .sum();
+            if selected == 0 {
+                done(false, "Tick at least one track (picture, sound or subtitles) to mux.".into());
+                return;
+            }
+            if job.output.trim().is_empty() {
+                done(false, "Type where the muxed file should go (Output file).".into());
+                return;
+            }
+            if let Some(input) = job.mux_inputs.iter().find(|i| !Path::new(&i.path).is_file()) {
+                done(false, format!("This input file was not found: {}", input.path));
+                return;
+            }
+            make_output_parent(&job.output);
+            let total = job
+                .mux_inputs
+                .iter()
+                .map(|i| i.duration_secs)
+                .fold(0.0f32, f32::max);
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            // Chapters: tsMuxer-style lists are turned into ffmetadata.
+            let mut temp_chapters: Option<PathBuf> = None;
+            let mut chapters_arg = String::new();
+            if !job.chapters.trim().is_empty() {
+                match std::fs::read_to_string(job.chapters.trim()) {
+                    Ok(text) => match chapter_metadata_text(&text, total) {
+                        Some(meta) => {
+                            let p = std::env::temp_dir().join(format!(
+                                "media_encoder_chapters_{}_{}.txt",
+                                std::process::id(),
+                                millis
+                            ));
+                            if std::fs::write(&p, meta).is_ok() {
+                                chapters_arg = p.to_string_lossy().to_string();
+                                temp_chapters = Some(p);
+                            }
+                        }
+                        None => {
+                            done(false, "The chapters file has no chapters in it. Use lines like CHAPTER01=00:00:00.000 and CHAPTER01NAME=Intro, or an ffmetadata file.".into());
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        done(false, format!("Could not read the chapters file: {}", e));
+                        return;
+                    }
+                }
+            }
+            let mut outputs: Vec<String> = Vec::new();
+            let ok;
+            if job.split_by == "none" {
+                let args = build_mux_args(&job.mux_inputs, &chapters_arg, &job.output);
+                ok = run_tool_pass(&ffmpeg_exe, &args, total, &tx);
+            } else {
+                let total_size: u64 = job.mux_inputs.iter().map(|i| i.size_bytes).sum();
+                let segment_secs = match job.split_by.as_str() {
+                    "parts" => {
+                        if total > 0.0 {
+                            total / job.parts.max(1) as f32
+                        } else {
+                            0.0
+                        }
+                    }
+                    "size" => segment_secs_for_part_size(
+                        total_size,
+                        total,
+                        job.size_mb as u64 * 1024 * 1024,
+                    ),
+                    _ => job.segment_secs,
+                };
+                if segment_secs <= 0.0 {
+                    if let Some(p) = &temp_chapters {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    done(false, "Could not tell how long the input is, so it cannot be split by time or size. Choose No split, or a number of equal parts.".into());
+                    return;
+                }
+                let pattern = split_output_pattern(&job.output);
+                let args =
+                    build_mux_segment_args(&job.mux_inputs, &chapters_arg, &pattern, segment_secs);
+                ok = run_tool_pass(&ffmpeg_exe, &args, total, &tx);
+                if ok {
+                    outputs = collect_named_parts(&job.output);
+                }
+            }
+            if let Some(p) = &temp_chapters {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = tx.send(SplitMsg::Progress(if ok { 1.0 } else { 0.0 }));
+            done(
+                ok,
+                if ok {
+                    if outputs.is_empty() {
+                        format!(
+                            "Muxed {} track(s) into one file (stream copy, nothing re-encoded):\n{}",
+                            selected, job.output
+                        )
+                    } else {
+                        format!(
+                            "Muxed {} track(s) and split into {} part(s):\n{}",
+                            selected,
+                            outputs.len(),
+                            outputs.join("\n")
+                        )
+                    }
+                } else {
+                    "ffmpeg could not mux these tracks. Check that every file plays, that the subtitles suit the output type (PGS subtitles need MKV or M2TS, not MP4), and that the output folder is writable.".into()
+                },
+            );
+        }
+        "join" => {
+            if job.files.len() < 2 {
+                done(false, "Add at least two parts to join together.".into());
+                return;
+            }
+            for f in &job.files {
+                if !Path::new(f).is_file() {
+                    done(false, format!("This part was not found: {}", f));
+                    return;
+                }
+            }
+            make_output_parent(&job.output);
+            if !ffmpeg_exe.is_empty() {
+                let millis = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let list_path = std::env::temp_dir().join(format!(
+                    "media_encoder_join_{}_{}.txt",
+                    std::process::id(),
+                    millis
+                ));
+                let list_s = list_path.to_string_lossy().to_string();
+                if std::fs::write(&list_path, concat_list_text(&job.files)).is_err() {
+                    done(false, "Could not write the temporary parts list.".into());
+                    return;
+                }
+                let total: f32 = job
+                    .files
+                    .iter()
+                    .map(|f| probe_duration_secs(f, &ffprobe_exe))
+                    .sum();
+                let args = build_join_copy_args(&list_s, &job.output);
+                let ok = run_tool_pass(&ffmpeg_exe, &args, total, &tx);
+                let _ = std::fs::remove_file(&list_path);
+                let _ = tx.send(SplitMsg::Progress(if ok { 1.0 } else { 0.0 }));
+                done(
+                    ok,
+                    if ok {
+                        format!("Joined {} parts into one file:\n{}", job.files.len(), job.output)
+                    } else {
+                        "ffmpeg could not join these parts. They need to be the same kind of file (for example all .mts parts from one split) — check they are in the right order.".into()
+                    },
+                );
+            } else {
+                match join_files_binary(&job.files, &job.output) {
+                    Ok(()) => done(
+                        true,
+                        format!(
+                            "Joined {} parts into one file:\n{}\n(parts copied back together — ffmpeg was not found, so this works best with MTS/M2TS parts)",
+                            job.files.len(),
+                            job.output
+                        ),
+                    ),
+                    Err(e) => done(false, e),
+                }
+            }
+        }
+        "combine" => {
+            if !Path::new(&job.source).is_file() {
+                done(false, format!("The video file was not found: {}", job.source));
+                return;
+            }
+            if !Path::new(&job.audio).is_file() {
+                done(false, format!("The sound file was not found: {}", job.audio));
+                return;
+            }
+            if ffmpeg_exe.is_empty() {
+                done(
+                    false,
+                    "Combining a separate video file and a separate sound file needs ffmpeg, which was not found on this computer. Install ffmpeg (or use the queue with Stream Copy quality to remux a single file).".into(),
+                );
+                return;
+            }
+            make_output_parent(&job.output);
+            let total = probe_duration_secs(&job.source, &ffprobe_exe);
+            let args = build_combine_copy_args_with_subtitle(
+                &job.source,
+                &job.audio,
+                &job.subtitle,
+                &job.output,
+            );
+            let ok = run_tool_pass(&ffmpeg_exe, &args, total, &tx);
+            let _ = tx.send(SplitMsg::Progress(if ok { 1.0 } else { 0.0 }));
+            done(
+                ok,
+                if ok {
+                    format!("Combined into one file (picture, sound and subtitles copied, nothing re-encoded):\n{}", job.output)
+                } else {
+                    "ffmpeg could not combine these files. Check that the first file really contains picture and the second really contains sound, that a subtitle file is a real subtitle track, and that the output file ending matches one of the choices above.".into()
+                },
+            );
+        }
+        "demux" => {
+            if !Path::new(&job.source).is_file() {
+                done(false, format!("That file was not found: {}", job.source));
+                return;
+            }
+            if ffmpeg_exe.is_empty() {
+                done(
+                    false,
+                    "Taking a file apart (demux) needs ffmpeg, which was not found on this computer. Install ffmpeg, or use the queue with Stream Copy quality to remux a single file.".into(),
+                );
+                return;
+            }
+            let selected: Vec<MediaStream> =
+                job.streams.iter().filter(|s| s.selected).cloned().collect();
+            if selected.is_empty() {
+                done(false, "Tick at least one stream to extract.".into());
+                return;
+            }
+            let paths = demux_output_paths(&job.source, &job.output, &job.streams);
+            let dir = demux_output_dir(&job.source, &job.output);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                done(false, format!("Could not create the output folder: {}", e));
+                return;
+            }
+            let total = selected.len() as f32;
+            let mut written: Vec<String> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
+            for (i, st) in selected.iter().enumerate() {
+                let Some(pos) = job.streams.iter().position(|s| s.index == st.index) else {
+                    continue;
+                };
+                let Some(path) = paths.get(pos).cloned().filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                let (_, fmt) = elementary_stream_format(&st.kind, &st.codec);
+                let mut args: Vec<String> = vec![
+                    "-y".into(),
+                    "-nostdin".into(),
+                    "-i".into(),
+                    job.source.clone(),
+                    "-map".into(),
+                    format!("0:{}", st.index),
+                    "-c".into(),
+                    "copy".into(),
+                ];
+                if let Some(f) = fmt {
+                    args.push("-f".into());
+                    args.push(f.into());
+                }
+                args.push(path.clone());
+                // 0.0: the per-stream time lines are not shown; progress
+                // moves once per finished stream instead.
+                let ok = run_tool_pass(&ffmpeg_exe, &args, 0.0, &tx);
+                let usable = ok
+                    && std::fs::metadata(&path)
+                        .map(|m| m.len() > 0)
+                        .unwrap_or(false);
+                if usable {
+                    written.push(path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                    // Some codecs have no raw muxer: try a small
+                    // Matroska file (.mka for sound) instead.
+                    let fallback = Path::new(&path)
+                        .with_extension(if st.kind == "audio" { "mka" } else { "mkv" })
+                        .to_string_lossy()
+                        .to_string();
+                    let mut args2: Vec<String> = vec![
+                        "-y".into(),
+                        "-nostdin".into(),
+                        "-i".into(),
+                        job.source.clone(),
+                        "-map".into(),
+                        format!("0:{}", st.index),
+                        "-c".into(),
+                        "copy".into(),
+                        fallback.clone(),
+                    ];
+                    if fallback == path {
+                        args2 = args;
+                    }
+                    let ok2 = run_tool_pass(&ffmpeg_exe, &args2, 0.0, &tx);
+                    if ok2
+                        && std::fs::metadata(&fallback)
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false)
+                    {
+                        written.push(fallback);
+                    } else {
+                        failed.push(media_stream_label(st));
+                    }
+                }
+                let _ = tx.send(SplitMsg::Progress((i + 1) as f32 / total));
+            }
+            let _ = tx.send(SplitMsg::Progress(if failed.is_empty() { 1.0 } else { 0.5 }));
+            if written.is_empty() {
+                done(
+                    false,
+                    "ffmpeg could not extract any of the ticked streams. Check the file plays and the output folder is writable.".into(),
+                );
+            } else {
+                let mut msg = format!(
+                    "Took the file apart into {} stream(s) (stream copy — nothing re-encoded):\n{}",
+                    written.len(),
+                    written.join("\n")
+                );
+                if !failed.is_empty() {
+                    msg.push_str(&format!(
+                        "\nCould not extract: {}",
+                        failed.join(", ")
+                    ));
+                }
+                done(failed.is_empty(), msg);
+            }
+        }
+        _ => {
+            // "split"
+            let src_path = Path::new(&job.source);
+            if !src_path.is_file() {
+                done(false, format!("That file was not found: {}", job.source));
+                return;
+            }
+            make_output_parent(&job.output);
+            let src_size = std::fs::metadata(src_path).map(|m| m.len()).unwrap_or(0);
+            let duration = probe_duration_secs(&job.source, &ffprobe_exe);
+            let segment_secs: f32 = match job.split_by.as_str() {
+                "parts" => {
+                    if duration > 0.0 {
+                        duration / job.parts.max(1) as f32
+                    } else {
+                        0.0
+                    }
+                }
+                "size" => segment_secs_for_part_size(
+                    src_size,
+                    duration,
+                    job.size_mb as u64 * 1024 * 1024,
+                ),
+                _ => job.segment_secs,
+            };
+            if !ffmpeg_exe.is_empty() && segment_secs > 0.0 {
+                let pattern = split_output_pattern(&job.output);
+                let args = build_split_copy_args(&job.source, &pattern, segment_secs);
+                let ok = run_tool_pass(&ffmpeg_exe, &args, duration, &tx);
+                let _ = tx.send(SplitMsg::Progress(if ok { 1.0 } else { 0.0 }));
+                if ok {
+                    let parts = collect_named_parts(&job.output);
+                    let list = if parts.is_empty() {
+                        job.output.clone()
+                    } else {
+                        parts.join("\n")
+                    };
+                    done(
+                        true,
+                        format!(
+                            "Split into {} part(s), numbered in order (stream copy — nothing re-encoded):\n{}",
+                            parts.len().max(1),
+                            list
+                        ),
+                    );
+                } else {
+                    done(
+                        false,
+                        "ffmpeg could not split this file. MTS, M2TS, MKV, MP4 and MPG files split fine — check the file can be played and the output folder is writable.".into(),
+                    );
+                }
+                return;
+            }
+            if is_ts_path(&job.source) {
+                // No ffmpeg (or no known duration): cut whole TS
+                // packets — the parts join back together exactly.
+                let part_bytes: u64 = match job.split_by.as_str() {
+                    "parts" => {
+                        let n = job.parts.max(1) as u64;
+                        (src_size + n - 1) / n
+                    }
+                    "size" => job.size_mb as u64 * 1024 * 1024,
+                    _ => {
+                        if duration > 0.0 && segment_secs > 0.0 {
+                            (src_size as f64 * segment_secs as f64 / duration as f64) as u64
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if part_bytes == 0 {
+                    done(
+                        false,
+                        "Could not tell how long this file is, so it cannot be cut by time. Choose equal parts or a part size instead.".into(),
+                    );
+                    return;
+                }
+                let _ = tx.send(SplitMsg::Progress(0.3));
+                match split_ts_file(&job.source, part_bytes) {
+                    Ok(parts) => {
+                        let _ = tx.send(SplitMsg::Progress(1.0));
+                        done(
+                            true,
+                            format!(
+                                "Split into {} part(s) by copying transport-stream packets (no ffmpeg was found):\n{}",
+                                parts.len(),
+                                parts.join("\n")
+                            ),
+                        );
+                    }
+                    Err(e) => done(false, e),
+                }
+                return;
+            }
+            if ffmpeg_exe.is_empty() {
+                done(
+                    false,
+                    "Splitting this kind of file needs ffmpeg, which was not found on this computer. (MTS/M2TS transport-stream files can be split without it — choose one of those, or install ffmpeg.)".into(),
+                );
+            } else {
+                done(
+                    false,
+                    "Could not tell how long this file is, so it cannot be cut into equal parts or by size. Try splitting every few minutes instead.".into(),
+                );
+            }
+        }
+    }
+}
+
+fn parse_ffmpeg_time(s: &str) -> Option<f32> {
+    let mut parts = s.split(':');
+    let h: f32 = parts.next()?.parse().ok()?;
+    let m: f32 = parts.next()?.parse().ok()?;
+    let sec: f32 = parts.next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+// ---------- finding the real converter + preview sizing ----------
+
+/// Length / size / dimensions of a media file, as far as they can be
+/// probed without decoding it. Zeroes mean "unknown".
+#[derive(Clone, Copy, Debug, Default)]
+struct MediaInfo {
+    duration_secs: f32,
+    width: u32,
+    height: u32,
+}
+
+/// Is `exe` runnable?
+fn tool_runs(exe: &str) -> bool {
+    Command::new(exe)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Paths whose `<dir>/<name>.exe` might be ffmpeg/ffprobe: next to this
+/// program, the usual install folders, and WinGet's per-user Packages
+/// folder (where `winget install ffmpeg` puts it — often not on PATH
+/// until the desktop restarts).
+fn tool_candidate_dirs(name: &str) -> Vec<PathBuf> {
+    let exe_name = format!("{}.exe", name);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(dir) = me.parent() {
+            dirs.push(dir.to_path_buf());
+            dirs.push(dir.join("bin"));
+        }
+    }
+    for base in [
+        r"C:\ffmpeg\bin",
+        r"C:\ffmpeg",
+        r"C:\Program Files\ffmpeg\bin",
+        r"C:\ProgramData\chocolatey\bin",
+    ] {
+        dirs.push(PathBuf::from(base));
+    }
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(&la).join(r"Microsoft\WindowsApps"));
+        let pkgs = PathBuf::from(&la).join(r"Microsoft\WinGet\Packages");
+        if let Ok(entries) = std::fs::read_dir(&pkgs) {
+            for entry in entries.flatten() {
+                let pkg = entry.path();
+                dirs.push(pkg.join("bin"));
+                if let Ok(subs) = std::fs::read_dir(&pkg) {
+                    for sub in subs.flatten() {
+                        dirs.push(sub.path().join("bin"));
+                    }
+                }
+            }
+        }
+        let _ = &exe_name;
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(
+            PathBuf::from(&profile)
+                .join("scoop")
+                .join("apps")
+                .join(name)
+                .join("current")
+                .join("bin"),
+        );
+    }
+    dirs
+}
+
+/// Find a runnable ffmpeg/ffprobe: environment override, next to this
+/// program, on PATH, then the usual install folders.
+fn find_tool(name: &str) -> Option<String> {
+    for var in [
+        format!("MEDIA_ENCODER_{}", name.to_uppercase()),
+        format!("{}_PATH", name.to_uppercase()),
+    ] {
+        if let Ok(v) = std::env::var(&var) {
+            let v = v.trim().to_string();
+            if !v.is_empty() && (Path::new(&v).is_file() || tool_runs(&v)) {
+                return Some(v);
+            }
+        }
+    }
+    let exe_name = format!("{}.exe", name);
+    for dir in tool_candidate_dirs(name) {
+        let cand = dir.join(&exe_name);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().to_string());
+        }
+    }
+    if tool_runs(name) {
+        return Some(name.to_string());
+    }
+    None
+}
+
+/// Probe duration/size with ffprobe when present; either way, fall back
+/// to reading the MP4/MOV boxes ourselves for anything still unknown
+/// (films often keep their index at the end of the file, hence seeking).
+fn probe_media(path: &Path, ffprobe: Option<&str>) -> MediaInfo {
+    let mut info = MediaInfo::default();
+    if let Some(exe) = ffprobe.filter(|s| !s.is_empty()) {
+        if let Ok(out) = Command::new(exe)
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+            .arg(path)
+            .output()
+        {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                info.duration_secs = s.trim().parse::<f32>().unwrap_or(0.0);
+            }
+        }
+        if let Ok(out) = Command::new(exe)
+            .args([
+                "-v", "error", "-select_streams", "v:0", "-show_entries",
+                "stream=width,height", "-of", "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+        {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                let first = s.lines().next().unwrap_or("");
+                let mut parts = first.split(',');
+                if let (Some(w), Some(h)) = (parts.next(), parts.next()) {
+                    info.width = w.trim().parse().unwrap_or(0);
+                    info.height = h.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    if info.duration_secs <= 0.0 || info.width == 0 {
+        let m = probe_mp4(path);
+        if info.duration_secs <= 0.0 {
+            info.duration_secs = m.duration_secs;
+        }
+        if info.width == 0 {
+            info.width = m.width;
+            info.height = m.height;
+        }
+    }
+    info
+}
+
+fn probe_mp4(path: &Path) -> MediaInfo {
+    let mut info = MediaInfo::default();
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return info;
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    walk_mp4_boxes(&mut f, 0, len, &mut info, 0);
+    info
+}
+
+fn walk_mp4_boxes(f: &mut std::fs::File, start: u64, end: u64, info: &mut MediaInfo, depth: u32) {
+    if depth > 6 || end.saturating_sub(start) < 8 {
+        return;
+    }
+    let mut pos = start;
+    while pos + 8 <= end {
+        if f.seek(SeekFrom::Start(pos)).is_err() {
+            return;
+        }
+        let mut hdr = [0u8; 8];
+        if f.read_exact(&mut hdr).is_err() {
+            return;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let (box_size, header_len): (u64, u64) = if size32 == 1 {
+            let mut b = [0u8; 8];
+            if f.read_exact(&mut b).is_err() {
+                return;
+            }
+            (u64::from_be_bytes(b), 16)
+        } else if size32 == 0 {
+            (end - pos, 8)
+        } else {
+            (size32 as u64, 8)
+        };
+        if box_size < header_len {
+            return;
+        }
+        let box_end = (pos + box_size).min(end);
+        let payload_start = pos + header_len;
+        match &hdr[4..8] {
+            b"moov" | b"trak" | b"mdia" => {
+                walk_mp4_boxes(f, payload_start, box_end, info, depth + 1)
+            }
+            b"mvhd" | b"mdhd" => {
+                if let Some(d) = mp4_header_duration(f, payload_start, box_end) {
+                    if d > info.duration_secs {
+                        info.duration_secs = d;
+                    }
+                }
+            }
+            b"tkhd" => {
+                if info.width == 0 && box_end >= payload_start + 8 {
+                    if f.seek(SeekFrom::Start(box_end - 8)).is_ok() {
+                        let mut b = [0u8; 8];
+                        if f.read_exact(&mut b).is_ok() {
+                            // Last two 32-bit values are width/height as
+                            // 16.16 fixed point.
+                            info.width = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) >> 16;
+                            info.height = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) >> 16;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos += box_size;
+    }
+}
+
+fn mp4_header_duration(f: &mut std::fs::File, start: u64, end: u64) -> Option<f32> {
+    let len = (end - start) as usize;
+    if len < 20 {
+        return None;
+    }
+    let mut buf = vec![0u8; len.min(40)];
+    f.seek(SeekFrom::Start(start)).ok()?;
+    f.read_exact(&mut buf).ok()?;
+    let u32at = |i: usize| u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]);
+    let (timescale, duration) = if buf[0] == 1 {
+        let d = u64::from_be_bytes([
+            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+        ]);
+        (u32at(20) as f64, d as f64)
+    } else {
+        (u32at(12) as f64, u32at(16) as f64)
+    };
+    if timescale > 0.0 && duration > 0.0 {
+        Some((duration / timescale) as f32)
+    } else {
+        None
+    }
+}
+
+/// Estimated size of the encoded file for a job: duration × (video +
+/// audio bitrate). Target-bitrate jobs use their bitrate directly;
+/// quality (CRF/VBR) jobs estimate bits from the pixel count, so the
+/// same quality at 4K (3840×2160) comes out about four times the size
+/// of 1080p — and never identical to the source just because both are
+/// MP4. This is what preview mode writes, and what Export Settings
+/// shows as the expected size.
+fn estimated_output_bytes(job: &Job, info: &MediaInfo, src_size: u64) -> u64 {
+    let audio_only = is_audio_only_format(&job.format);
+    let image_seq = is_image_sequence_format(&job.format) && !audio_only;
+    let fps: f64 = parse_fps_value(&job.fps)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(25.0);
+    let quality = job.quality.to_lowercase();
+    let target_mode = quality.contains("target bitrate");
+    // A stream-copy remux keeps every byte of picture and sound, so the
+    // output is (container overhead aside) the size of the source.
+    if is_stream_copy_quality(&job.quality) && src_size > 0 {
+        return src_size;
+    }
+    let cap = disc_bitrate_cap(&job.format);
+
+    let mut v_kbps = 0.0f64;
+    if job.export_video && !audio_only && !image_seq {
+        if target_mode {
+            // Same ceilings the real encode uses (disc video cap and
+            // combined video+audio cap), so estimates stay honest.
+            v_kbps = effective_video_bitrate(job) as f64;
+        } else {
+            let (sw, sh) = spec_frame_size(&job.format, job.width, job.height, &job.fps);
+            let w = sw.max(16) as f64;
+            let h = sh.max(16) as f64;
+            let bpp = if quality.contains("highest") {
+                0.42
+            } else if quality.contains("medium") {
+                0.075
+            } else if quality.contains("low") {
+                0.035
+            } else if quality.contains("match source") {
+                0.14
+            } else {
+                0.18 // High Quality (VBR)
+            };
+            v_kbps = w * h * fps.max(1.0) * bpp / 1000.0;
+        }
+        if cap > 0 {
+            v_kbps = v_kbps.min(cap as f64);
+        }
+        let total_cap = disc_total_cap(&job.format);
+        if total_cap > 0 && job.export_audio {
+            let a = job_audio_kbps_estimate(job) as f64;
+            if a > 0.0 && v_kbps + a > total_cap as f64 {
+                v_kbps = (total_cap as f64 - a).max(100.0);
+            }
+        }
+    }
+
+    let mut a_kbps = 0.0f64;
+    if job.export_audio && !image_seq && !job.format.to_lowercase().contains("gif") {
+        if is_atmos_joc_codec(&job.audio_codec) {
+            a_kbps = if job.audio_bitrate_kbps > 0 {
+                job.audio_bitrate_kbps.min(768)
+            } else {
+                768
+            } as f64;
+        } else if job.audio_bitrate_kbps > 0 {
+            let acap = disc_audio_bitrate_cap(&job.format, &job.audio_codec);
+            a_kbps = if acap > 0 {
+                job.audio_bitrate_kbps.min(acap) as f64
+            } else {
+                job.audio_bitrate_kbps as f64
+            };
+        } else if audio_is_lossless(&job.audio_codec) {
+            // Lossless/copy audio keeps roughly its share of the source.
+            if info.duration_secs > 0.0 && src_size > 0 {
+                let total = src_size as f64 * 8.0 / info.duration_secs as f64 / 1000.0;
+                a_kbps = (total * 0.15).max(192.0);
+            } else if channel_count(&job.audio_channels) > 2 {
+                a_kbps = 640.0;
+            } else {
+                a_kbps = 256.0;
+            }
+        } else if channel_count(&job.audio_channels) > 2 {
+            a_kbps = 384.0;
+        } else {
+            a_kbps = 192.0;
+        }
+    }
+
+    let total_kbps = v_kbps + a_kbps;
+    if total_kbps <= 0.0 {
+        return src_size;
+    }
+    let duration = if info.duration_secs > 0.0 {
+        info.duration_secs as f64
+    } else if src_size > 0 {
+        src_size as f64 * 8.0 / (total_kbps * 1000.0)
+    } else {
+        60.0
+    };
+    let bytes = (duration * total_kbps * 1000.0 / 8.0).round();
+    if bytes > 0.0 {
+        bytes as u64
+    } else {
+        src_size
+    }
+}
+
+fn fmt_bytes(n: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if n < KB {
+        format!("{} B", n)
+    } else if n < MB {
+        format!("{:.1} KB", n as f64 / KB as f64)
+    } else if n < GB {
+        format!("{:.1} MB", n as f64 / MB as f64)
+    } else {
+        format!("{:.2} GB", n as f64 / GB as f64)
+    }
+}
+
+/// Preview-mode output (no ffmpeg): a small explanatory header followed
+/// by a file of exactly the estimated encoded size. The size is the
+/// point — a 4K request produces a ~4× (or bitrate-set) larger file,
+/// visible in any file manager, instead of a copy of the source.
+fn write_preview_file(dst_path: &str, header: &str, target: u64) -> bool {
+    let dst = Path::new(dst_path);
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let mut f = match std::fs::File::create(dst) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if f.write_all(header.as_bytes()).is_err() {
+        return false;
+    }
+    let len = target.max(header.len() as u64);
+    if f.set_len(len).is_err() {
+        return false;
+    }
+    f.flush().is_ok()
+}
+
+fn preview_header(job: &Job, target: u64, extra: &str) -> String {
+    format!(
+        "ChimeraCraft preview output (ffmpeg was not found, so this file was not really converted).\n\
+         Source: {}\n\
+         Requested: {} {}x{} {} at {} kbps video / {} kbps audio\n\
+         Estimated encoded size: {} bytes\n\
+         {}{}\
+         Install ffmpeg and encode again for a real converted file.\n",
+        job.source,
+        job.format,
+        job.width,
+        job.height,
+        job.fps,
+        job.bitrate_kbps,
+        job.audio_bitrate_kbps,
+        target,
+        extra,
+        if extra.is_empty() { String::new() } else { "\n".to_string() }
+    )
+}
+
+fn write_preview_output(job: &Job, info: &MediaInfo, target: u64) -> bool {
+    let authoring = !job.authoring_export.trim().is_empty()
+        && !job.authoring_export.to_lowercase().contains("none")
+        && job.export_video
+        && job.export_audio
+        && !is_audio_only_format(&job.format);
+    let parts = if authoring || job.split_mode.to_lowercase().contains("split") {
+        split_part_count(job, info.duration_secs)
+    } else {
+        1
+    };
+    if authoring {
+        // Preview of the Encore/DiscCraft export: separate video and
+        // audio placeholder files (sized for their streams, split into
+        // the same numbered parts) plus the notes sheet.
+        let src_size = std::fs::metadata(&job.source).map(|m| m.len()).unwrap_or(0);
+        let mut vjob = job.clone();
+        vjob.export_audio = false;
+        let v_total = estimated_output_bytes(&vjob, info, src_size);
+        let mut ajob = job.clone();
+        ajob.export_video = false;
+        let a_total = estimated_output_bytes(&ajob, info, src_size);
+        let v_total = if v_total > 0 { v_total } else { target * 9 / 10 };
+        let a_total = if a_total > 0 { a_total } else { target / 10 };
+        let vpath = authoring_video_path(&job.output, &job.format);
+        let apath = authoring_audio_path(&job.output, &job.audio_codec);
+        let mut ok = true;
+        for n in 0..parts.max(1) {
+            let (vp, ap) = if parts > 1 {
+                (split_part_path(&vpath, n), split_part_path(&apath, n))
+            } else {
+                (vpath.clone(), apath.clone())
+            };
+            let vsize = if parts > 1 { v_total / parts as u64 } else { v_total };
+            let asize = if parts > 1 { a_total / parts as u64 } else { a_total };
+            let extra = format!(
+                "Authoring export for {} (preview): video-only and audio-only files.\n",
+                job.authoring_export
+            );
+            ok &= write_preview_file(&vp, &preview_header(job, vsize, &extra), vsize.max(1));
+            ok &= write_preview_file(&ap, &preview_header(job, asize, &extra), asize.max(1));
+        }
+        let manifest_path = authoring_path(&job.output, "authoring", "txt");
+        let _ = std::fs::write(&manifest_path, authoring_manifest_text(job, info.duration_secs));
+        return ok;
+    }
+    if parts > 1 {
+        // Preview of a split encode: one sized placeholder per part.
+        let mut ok = true;
+        for n in 0..parts {
+            let p = split_part_path(&job.output, n);
+            let size = if n + 1 == parts {
+                target - (target / parts as u64) * (parts as u64 - 1)
+            } else {
+                target / parts as u64
+            };
+            let extra = format!(
+                "Split part {} of {} ({}) of the full encode.",
+                n + 1,
+                parts,
+                if job.split_mode.contains("disc") {
+                    job.split_disc.clone()
+                } else {
+                    format!("{} equal parts", parts)
+                }
+            );
+            ok &= write_preview_file(&p, &preview_header(job, size, &extra), size.max(1));
+        }
+        return ok;
+    }
+    write_preview_file(&job.output, &preview_header(job, target, ""), target)
+}
+
+fn save_color_image(img: &egui::ColorImage, path: &Path) -> bool {
+    let (w, h) = (img.size[0] as u32, img.size[1] as u32);
+    if w == 0 || h == 0 {
+        return false;
+    }
+    let mut rgb = image::RgbImage::new(w, h);
+    for (x, y, pixel) in rgb.enumerate_pixels_mut() {
+        let c = img[(x as usize, y as usize)];
+        *pixel = image::Rgb([c.r(), c.g(), c.b()]);
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    rgb.save(path).is_ok()
+}
+
+// ---------- drawing helpers ----------
+fn draw_panel_frame(ui: &egui::Ui, rect: Rect, focused: bool, pal: &Palette) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, pal.panel);
+    let stroke = if focused {
+        Stroke::new(1.5, pal.focus_border)
+    } else {
+        Stroke::new(1.0, pal.border)
+    };
+    painter.rect_stroke(rect, 0.0, stroke);
+}
+
+fn draw_disclosure(painter: &egui::Painter, center: egui::Pos2, expanded: bool, color: Color32) {
+    let s = 4.2;
+    let pts = if expanded {
+        vec![
+            egui::pos2(center.x - s, center.y - 2.0),
+            egui::pos2(center.x + s, center.y - 2.0),
+            egui::pos2(center.x, center.y + 3.0),
+        ]
+    } else {
+        vec![
+            egui::pos2(center.x - 2.0, center.y - s),
+            egui::pos2(center.x - 2.0, center.y + s),
+            egui::pos2(center.x + 3.0, center.y),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+fn paint_text(painter: &egui::Painter, pos: egui::Pos2, text: &str, size: f32, color: Color32) {
+    painter.text(
+        pos,
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(size),
+        color,
+    );
+}
+
+/// Draws the tab strip; returns true when the close (x) was clicked.
+fn tab_strip(ui: &egui::Ui, rect: Rect, title: &str, active: bool, pal: &Palette) -> bool {
+    let painter = ui.painter();
+    painter.rect_filled(
+        Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 21.0)),
+        0.0,
+        pal.tab_bg,
+    );
+    painter.line_segment(
+        [egui::pos2(rect.min.x, rect.min.y + 21.0), egui::pos2(rect.max.x, rect.min.y + 21.0)],
+        Stroke::new(1.0, pal.border),
+    );
+    let tab_w = (title.len() as f32) * 6.2 + 34.0;
+    let tab_rect = Rect::from_min_size(rect.min, Vec2::new(tab_w, 21.0));
+    painter.rect_filled(tab_rect, 0.0, pal.tab_active);
+    if active {
+        painter.line_segment(
+            [egui::pos2(tab_rect.min.x, tab_rect.max.y - 1.0), egui::pos2(tab_rect.max.x, tab_rect.max.y - 1.0)],
+            Stroke::new(1.5, pal.focus_border),
+        );
+    }
+    paint_text(painter, egui::pos2(rect.min.x + 7.0, rect.min.y + 10.5), title, 11.0, pal.text);
+    // close x
+    let close_rect = Rect::from_min_size(
+        egui::pos2(rect.min.x + tab_w - 18.0, rect.min.y + 3.0),
+        Vec2::new(15.0, 15.0),
+    );
+    paint_text(painter, egui::pos2(close_rect.min.x + 3.0, close_rect.min.y + 8.0), "x", 11.0, pal.muted);
+    // little panel-menu glyph on the right (three short lines)
+    for dy in [-3.0f32, 0.0, 3.0] {
+        painter.line_segment(
+            [
+                egui::pos2(rect.max.x - 18.0, rect.min.y + 10.5 + dy),
+                egui::pos2(rect.max.x - 8.0, rect.min.y + 10.5 + dy),
+            ],
+            Stroke::new(1.2, pal.muted),
+        );
+    }
+    ui.interact(close_rect, ui.id().with(("close_tab", title)), Sense::click())
+        .clicked()
+}
+
+fn table_header(ui: &egui::Ui, rect: Rect, cols: &[(&str, f32)], pal: &Palette) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, pal.header_bg);
+    painter.line_segment(
+        [egui::pos2(rect.min.x, rect.max.y - 0.5), egui::pos2(rect.max.x, rect.max.y - 0.5)],
+        Stroke::new(1.0, pal.border),
+    );
+    for (label, frac) in cols {
+        let x = rect.min.x + rect.width() * frac + 4.0;
+        paint_text(painter, egui::pos2(x, rect.center().y), label, 11.0, pal.muted);
+    }
+}
+
+fn small_button(ui: &mut egui::Ui, label: &str, tooltip: &str, pal: &Palette) -> egui::Response {
+    let btn = egui::Button::new(egui::RichText::new(label).size(11.0).color(pal.text))
+        .fill(pal.button_bg)
+        .stroke(Stroke::new(1.0, pal.border));
+    ui.add(btn).on_hover_text(tooltip)
+}
+
+fn toolbar_button(ui: &mut egui::Ui, label: &str, tooltip: &str, enabled: bool, pal: &Palette) -> egui::Response {
+    let color = if enabled { pal.text } else { pal.muted };
+    let btn = egui::Button::new(egui::RichText::new(label).size(12.0).color(color))
+        .fill(pal.button_bg)
+        .stroke(Stroke::new(1.0, pal.border));
+    let resp = ui.add_enabled(enabled, btn);
+    resp.on_hover_text(tooltip)
+}
+
+fn pill_text(ui: &egui::Ui, center: egui::Pos2, text: &str, pal: &Palette) {
+    let painter = ui.painter();
+    let w = text.len() as f32 * 6.0 + 26.0;
+    let rect = Rect::from_center_size(center, Vec2::new(w, 22.0));
+    painter.rect_filled(rect, 11.0, pal.pill_bg);
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(11.5),
+        pal.text,
+    );
+}
+
+// ---------- the program's picture ----------
+// The picture the person attached, carried inside the program so it is
+// always there (no separate file needed next to the program).
+const LOGO_JPEG: &[u8] = include_bytes!("../assets/chimera-craft.jpg");
+
+/// Decode the attached picture to plain RGBA pixels, for the window icon
+/// and the About window. None when the picture cannot be read.
+fn logo_pixels() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(LOGO_JPEG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+/// The picture the person attached for the start-up splash (a round badge
+/// with a transparent background, so it sits nicely on the blue glow).
+const SPLASH_PNG: &[u8] = include_bytes!("../assets/picture-3.png");
+
+/// Decode the splash picture to plain RGBA pixels. None when it cannot be
+/// read (the splash then still draws its background and progress bar).
+fn splash_logo_pixels() -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(SPLASH_PNG).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((img.into_raw(), w, h))
+}
+
+// ---------- start-up splash: the cat turns into the dog ----------
+/// How long the splash stays up, in seconds, before the main window opens.
+const SPLASH_TOTAL: f32 = 3.0;
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp_colour(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        lerp_f32(a.r() as f32, b.r() as f32, t) as u8,
+        lerp_f32(a.g() as f32, b.g() as f32, t) as u8,
+        lerp_f32(a.b() as f32, b.b() as f32, t) as u8,
+        lerp_f32(a.a() as f32, b.a() as f32, t) as u8,
+    )
+}
+
+fn faded(c: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha.clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+fn smooth_step(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn ellipse_points(center: egui::Pos2, rx: f32, ry: f32, n: usize) -> Vec<egui::Pos2> {
+    (0..n)
+        .map(|i| {
+            let a = i as f32 / n as f32 * std::f32::consts::TAU;
+            egui::pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
+        })
+        .collect()
+}
+
+fn paint_ellipse(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    rx: f32,
+    ry: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    painter.add(egui::Shape::convex_polygon(
+        ellipse_points(center, rx, ry, 48),
+        fill,
+        stroke,
+    ));
+}
+
+fn paint_triangle(
+    painter: &egui::Painter,
+    a: egui::Pos2,
+    b: egui::Pos2,
+    c: egui::Pos2,
+    fill: Color32,
+) {
+    painter.add(egui::Shape::convex_polygon(
+        vec![a, b, c],
+        fill,
+        Stroke::NONE,
+    ));
+}
+
+/// Draw the chimera at `center`: a cat that turns into a dog as `morph`
+/// runs from 0 to 1. Everything is plain shapes measured in units of
+/// `scale` pixels, so it stays crisp at any window size.
+fn draw_chimera(painter: &egui::Painter, center: egui::Pos2, scale: f32, morph: f32, time: f32) {
+    let s = scale;
+    let m = smooth_step((morph - 0.10) / 0.80);
+    let bob = (time * 2.6).sin() * 0.02 * (1.0 - m) + (time * 3.6).sin() * 0.015 * m;
+    let c = egui::pos2(center.x, center.y + bob * s);
+    let p = |x: f32, y: f32| egui::pos2(c.x + x * s, c.y + y * s);
+
+    let fur_cat = Color32::from_rgb(0xe8, 0xa1, 0x5a);
+    let fur_dog = Color32::from_rgb(0xc9, 0x8f, 0x52);
+    let fur = lerp_colour(fur_cat, fur_dog, m);
+    let stripe = Color32::from_rgb(0xc2, 0x76, 0x2f);
+    let ear_dog = Color32::from_rgb(0x8a, 0x5a, 0x33);
+    let cream = Color32::from_rgb(0xf6, 0xe6, 0xc8);
+    let pink = Color32::from_rgb(0xef, 0x9c, 0xa8);
+    let dark = Color32::from_rgb(0x3b, 0x26, 0x17);
+    let line = (0.022 * s).max(1.0);
+
+    // soft ground shadow
+    paint_ellipse(
+        painter,
+        p(0.0, 1.02),
+        0.85 * s,
+        0.13 * s,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 46),
+        Stroke::NONE,
+    );
+
+    // tail: a curve of shrinking circles, curling as a cat and wagging as a dog
+    let wag = (time * 9.0).sin() * m;
+    let curl = (time * 2.0).sin() * (1.0 - m) * 0.06;
+    let base = p(0.40, 0.62);
+    let ctrl = p(1.16 + curl, 0.60 - m * 0.10 + wag * 0.06);
+    let tip = p(0.92 + curl, 0.02 + wag * 0.16);
+    for i in 0..=22 {
+        let q = i as f32 / 22.0;
+        let one = 1.0 - q;
+        let pos = egui::pos2(
+            one * one * base.x + 2.0 * one * q * ctrl.x + q * q * tip.x,
+            one * one * base.y + 2.0 * one * q * ctrl.y + q * q * tip.y,
+        );
+        let r = (0.085 - q * 0.045) * s;
+        painter.circle_filled(pos, r.max(1.0), fur);
+    }
+
+    // body and paws
+    paint_ellipse(painter, p(0.0, 0.80), 0.50 * s, 0.27 * s, fur, Stroke::NONE);
+    paint_ellipse(
+        painter,
+        p(0.0, 0.86),
+        0.24 * s,
+        0.16 * s,
+        faded(cream, 0.85),
+        Stroke::NONE,
+    );
+    for side in [-1.0f32, 1.0] {
+        paint_ellipse(
+            painter,
+            p(side * 0.24, 0.98),
+            0.14 * s,
+            0.08 * s,
+            cream,
+            Stroke::NONE,
+        );
+    }
+
+    // cat ears (behind the head, fading out)
+    let cat_a = 1.0 - m;
+    if cat_a > 0.01 {
+        for side in [-1.0f32, 1.0] {
+            paint_triangle(
+                painter,
+                p(side * 0.62, -0.40),
+                p(side * 0.31, -0.99),
+                p(side * 0.05, -0.43),
+                faded(fur_cat, cat_a),
+            );
+            paint_triangle(
+                painter,
+                p(side * 0.54, -0.46),
+                p(side * 0.31, -0.83),
+                p(side * 0.18, -0.47),
+                faded(pink, cat_a * 0.95),
+            );
+        }
+    }
+
+    // head
+    let head_rx = lerp_f32(0.73, 0.80, m);
+    let head_ry = lerp_f32(0.61, 0.62, m);
+    paint_ellipse(
+        painter,
+        p(0.0, 0.02),
+        head_rx * s,
+        head_ry * s,
+        fur,
+        Stroke::new(line, faded(dark, 0.25)),
+    );
+
+    // cat forehead stripes (fade out)
+    if cat_a > 0.01 {
+        for dx in [-0.20f32, 0.0, 0.20] {
+            painter.line_segment(
+                [p(dx, -0.46), p(dx * 1.12, -0.24)],
+                Stroke::new(line * 1.6, faded(stripe, 0.75 * cat_a)),
+            );
+        }
+    }
+
+    // dog patch around one eye (fade in)
+    if m > 0.01 {
+        paint_ellipse(
+            painter,
+            p(0.31, -0.03),
+            0.27 * s,
+            0.28 * s,
+            faded(ear_dog, 0.55 * m),
+            Stroke::NONE,
+        );
+        paint_ellipse(
+            painter,
+            p(0.31, -0.18),
+            0.10 * s,
+            0.07 * s,
+            faded(cream, 0.9 * m),
+            Stroke::NONE,
+        );
+    }
+
+    // dog ears (in front of the head sides, fading in)
+    if m > 0.01 {
+        for side in [-1.0f32, 1.0] {
+            let flap = (time * 3.0).sin() * 0.02 * m;
+            paint_ellipse(
+                painter,
+                p(side * 0.70, 0.04 + flap),
+                0.24 * s,
+                0.44 * s,
+                faded(ear_dog, m),
+                Stroke::NONE,
+            );
+            paint_ellipse(
+                painter,
+                p(side * 0.70, 0.13 + flap),
+                0.12 * s,
+                0.26 * s,
+                faded(Color32::from_rgb(0x69, 0x40, 0x24), m),
+                Stroke::NONE,
+            );
+        }
+    }
+
+    // muzzle
+    let mz_rx = lerp_f32(0.17, 0.31, m);
+    let mz_ry = lerp_f32(0.10, 0.19, m);
+    paint_ellipse(painter, p(0.0, 0.35), mz_rx * s, mz_ry * s, cream, Stroke::NONE);
+
+    // eyes (blinking every few seconds)
+    let phase = (time % 3.4) / 3.4;
+    let open = 1.0 - if phase > 0.96 {
+        ((phase - 0.96) / 0.04 * std::f32::consts::PI).sin()
+    } else {
+        0.0
+    };
+    let iris = lerp_colour(
+        Color32::from_rgb(0x7f, 0xb0, 0x69),
+        Color32::from_rgb(0x6b, 0x44, 0x23),
+        m,
+    );
+    for side in [-1.0f32, 1.0] {
+        paint_ellipse(
+            painter,
+            p(side * 0.28, -0.04),
+            0.105 * s,
+            0.115 * s * open.max(0.15),
+            cream,
+            Stroke::NONE,
+        );
+        if open > 0.2 {
+            painter.circle_filled(p(side * 0.28, -0.04), 0.075 * s, iris);
+            painter.circle_filled(p(side * 0.28, -0.04), 0.042 * s * open, dark);
+            painter.circle_filled(p(side * 0.28 - 0.025, -0.07), 0.018 * s, Color32::WHITE);
+        } else {
+            painter.line_segment(
+                [p(side * 0.18, -0.04), p(side * 0.38, -0.04)],
+                Stroke::new(line, dark),
+            );
+        }
+    }
+
+    // nose: the cat's little pink triangle becomes the dog's round dark nose
+    if cat_a > 0.01 {
+        paint_triangle(
+            painter,
+            p(-0.06, 0.20),
+            p(0.06, 0.20),
+            p(0.0, 0.28),
+            faded(Color32::from_rgb(0xd9, 0x7f, 0x8e), cat_a),
+        );
+    }
+    if m > 0.01 {
+        paint_ellipse(
+            painter,
+            p(0.0, 0.21),
+            0.095 * s,
+            0.07 * s,
+            faded(dark, m),
+            Stroke::NONE,
+        );
+        painter.circle_filled(p(-0.02, 0.19), 0.018 * s, faded(Color32::WHITE, 0.7 * m));
+    }
+
+    // mouth: a cat's small "w" becomes a dog's big smile with its tongue out
+    if cat_a > 0.01 {
+        let st = Stroke::new(line, faded(dark, cat_a));
+        painter.line_segment([p(0.0, 0.27), p(0.0, 0.33)], st);
+        painter.add(egui::Shape::line(
+            vec![
+                p(-0.09, 0.33),
+                p(-0.045, 0.38),
+                p(0.0, 0.33),
+                p(0.045, 0.38),
+                p(0.09, 0.33),
+            ],
+            st,
+        ));
+    }
+    if m > 0.01 {
+        let st = Stroke::new(line * 1.2, faded(dark, m));
+        let smile: Vec<egui::Pos2> = (0..=16)
+            .map(|i| {
+                let x = -0.13 + 0.26 * i as f32 / 16.0;
+                let y = 0.32 + 0.10 * (1.0 - (x / 0.13) * (x / 0.13));
+                p(x, y)
+            })
+            .collect();
+        painter.add(egui::Shape::line(smile, st));
+        paint_ellipse(
+            painter,
+            p(0.0, 0.46),
+            0.085 * s,
+            0.07 * s,
+            faded(pink, m),
+            Stroke::NONE,
+        );
+        painter.line_segment(
+            [p(0.0, 0.42), p(0.0, 0.50)],
+            Stroke::new(line * 0.8, faded(Color32::from_rgb(0xc7, 0x63, 0x74), m)),
+        );
+    }
+
+    // whiskers (cat only)
+    if cat_a > 0.01 {
+        let st = Stroke::new(line * 0.7, faded(dark, 0.7 * cat_a));
+        for (sy, ey) in [(0.30, 0.20), (0.34, 0.34), (0.38, 0.46)] {
+            painter.line_segment([p(-0.22, sy), p(-0.76, ey)], st);
+            painter.line_segment([p(0.22, sy), p(0.76, ey)], st);
+        }
+    }
+
+    // sparkles that burst while the change happens
+    let burst = (m * std::f32::consts::PI).sin();
+    if burst > 0.01 {
+        for i in 0..10 {
+            let a = i as f32 / 10.0 * std::f32::consts::TAU + time * 0.5;
+            let r = 1.05 + 0.10 * (time * 3.0 + i as f32).sin();
+            let pos = p(a.cos() * r, a.sin() * r * 0.72);
+            let twinkle = 0.5 + 0.5 * (time * 6.0 + i as f32 * 1.7).sin();
+            let size = (0.02 + 0.025 * twinkle) * s * burst;
+            let col = faded(
+                Color32::from_rgb(0xff, 0xd9, 0x8a),
+                burst * (0.45 + 0.55 * twinkle),
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(pos.x, pos.y - size),
+                    egui::pos2(pos.x + size * 0.4, pos.y),
+                    egui::pos2(pos.x, pos.y + size),
+                    egui::pos2(pos.x - size * 0.4, pos.y),
+                ],
+                col,
+                Stroke::NONE,
+            ));
+        }
+    }
+
+    // a little meow that becomes a woof
+    let (word, wa) = if m < 0.5 {
+        ("meow…", 1.0 - m * 2.0)
+    } else {
+        ("woof!", (m - 0.5) * 2.0)
+    };
+    if wa > 0.02 {
+        painter.text(
+            p(0.92, -0.68),
+            Align2::LEFT_CENTER,
+            word,
+            FontId::proportional((0.16 * s).max(11.0)),
+            faded(Color32::from_rgb(0xea, 0xf4, 0xff), wa * 0.9),
+        );
+    }
+}
+
+/// The whole splash screen: a glowing blue sky, the person's picture shown
+/// large, and a progress bar with a percentage. `time` is in seconds.
+fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::TextureHandle>) {
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+
+    // Deep blue night sky, darker at the top and glowing towards the middle.
+    let top = Color32::from_rgb(0x00, 0x06, 0x14);
+    let bottom = Color32::from_rgb(0x00, 0x31, 0x60);
+    let bands = 56;
+    for i in 0..bands {
+        let t0 = i as f32 / bands as f32;
+        let t1 = (i + 1) as f32 / bands as f32;
+        let band = Rect::from_min_max(
+            egui::pos2(rect.left(), rect.top() + rect.height() * t0),
+            egui::pos2(rect.right(), rect.top() + rect.height() * t1 + 1.0),
+        );
+        painter.rect_filled(band, 0.0, translucent(lerp_colour(top, bottom, t0)));
+    }
+
+    // The glowing blue halo behind the picture: a radial gradient painted as
+    // nested circles, gently breathing so the badge looks lit.
+    let stage = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.385);
+    let pulse = 1.0 + 0.035 * (time * 1.9).sin();
+    let sky = lerp_colour(top, bottom, 0.385);
+    let glow = Color32::from_rgb(0x2f, 0x8f, 0xdf);
+    let steps = 52;
+    for i in 0..steps {
+        let t = i as f32 / (steps - 1) as f32; // 0 outer .. 1 inner
+        let radius = rect.height() * (0.42 - 0.25 * t) * pulse;
+        let smooth = t * t * (3.0 - 2.0 * t);
+        let strength = 0.62 * smooth * (1.0 + 0.08 * (time * 1.9).sin());
+        painter.circle_filled(stage, radius, lerp_colour(sky, glow, strength));
+    }
+    painter.circle_filled(
+        stage,
+        rect.height() * 0.14 * pulse,
+        lerp_colour(sky, Color32::from_rgb(0x9f, 0xd8, 0xff), 0.5),
+    );
+
+    // slow dashed orbit around the picture, like a film reel turning
+    let ring = rect.height() * 0.25;
+    for i in 0..28 {
+        let a = i as f32 / 28.0 * std::f32::consts::TAU + time * 0.22;
+        let p0 = egui::pos2(stage.x + ring * a.cos(), stage.y + ring * a.sin());
+        let a1 = a + 0.075;
+        let p1 = egui::pos2(stage.x + ring * a1.cos(), stage.y + ring * a1.sin());
+        painter.line_segment(
+            [p0, p1],
+            Stroke::new(1.5, Color32::from_rgba_unmultiplied(0x9f, 0xd0, 0xf7, 46)),
+        );
+    }
+
+    // The picture, shown large: it breathes gently so the opening feels alive.
+    if let Some(tex) = logo {
+        let native = tex.size_vec2();
+        let aspect = (native.x / native.y.max(1.0)).max(0.2);
+        let mut h = (rect.height() * 0.40).min(rect.width() * 0.40);
+        let mut w = h * aspect;
+        if w > rect.width() * 0.60 {
+            w = rect.width() * 0.60;
+            h = w / aspect;
+        }
+        let breathe = 1.0 + 0.012 * (time * 2.2).sin();
+        let size = Vec2::new(w * breathe, h * breathe);
+        painter.image(
+            tex.id(),
+            Rect::from_center_size(stage, size),
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    // name
+    painter.text(
+        egui::pos2(rect.center().x, rect.top() + rect.height() * 0.61),
+        Align2::CENTER_CENTER,
+        "ChimeraCraft",
+        FontId::proportional(30.0),
+        Color32::from_rgb(0xea, 0xf4, 0xff),
+    );
+
+    // progress bar with a soft glow and a rounded fill
+    let bar_w = (rect.width() * 0.40).clamp(260.0, 480.0);
+    let bar = Rect::from_center_size(
+        egui::pos2(rect.center().x, rect.top() + rect.height() * 0.72),
+        Vec2::new(bar_w, 10.0),
+    );
+    painter.rect_filled(
+        bar,
+        5.0,
+        Color32::from_rgba_unmultiplied(0x06, 0x1a, 0x2e, 190),
+    );
+    painter.rect_stroke(
+        bar,
+        5.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x6e, 0xa8, 0xd8, 90)),
+    );
+    let progress = (time / (SPLASH_TOTAL - 0.25)).clamp(0.0, 1.0);
+    if progress > 0.005 {
+        let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * progress, bar.height()));
+        painter.rect_filled(
+            fill.expand(3.0),
+            8.0,
+            Color32::from_rgba_unmultiplied(0xe8, 0xb3, 0x3c, 30),
+        );
+        painter.rect_filled(fill, 5.0, pal.link);
+        // a small shine that runs along the filled part
+        let shine_x = bar.left() + fill.width() * ((time * 0.45) % 1.0);
+        painter.circle_filled(
+            egui::pos2(shine_x, bar.center().y),
+            3.0,
+            Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 90),
+        );
+    }
+
+    painter.text(
+        egui::pos2(rect.center().x, rect.top() + rect.height() * 0.765),
+        Align2::CENTER_CENTER,
+        format!("Loading… {}%", (progress * 100.0).round() as u32),
+        FontId::proportional(12.0),
+        Color32::from_rgb(0x9f, 0xc2, 0xe0),
+    );
+
+    let hint = 0.45 + 0.25 * (time * 2.2).sin();
+    painter.text(
+        egui::pos2(rect.center().x, rect.bottom() - 18.0),
+        Align2::CENTER_CENTER,
+        "Click or press any key to skip",
+        FontId::proportional(10.5),
+        Color32::from_rgba_unmultiplied(0x9f, 0xc2, 0xe0, (hint * 255.0) as u8),
+    );
+}
+
+// ---------- main ----------
+fn main() -> eframe::Result<()> {
+    let args = Args::parse();
+    let screenshot_mode = args.screenshot.is_some();
+
+    let mut native_options = eframe::NativeOptions::default();
+    // Follow the operating system's light/dark setting for the whole
+    // window (eframe applies it automatically once this is on).
+    native_options.follow_system_theme = true;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ChimeraCraft")
+        // Standard OS title bar (system colours and buttons), matching the
+        // OS light/dark theme just like any other Windows window.
+        .with_decorations(true)
+        // Slightly transparent window: the palette fills are drawn at
+        // 70% opacity (see UI_ALPHA), so let the desktop show gently
+        // through instead of an opaque clear colour.
+        .with_transparent(true)
+        .with_inner_size([1510.0, 799.0])
+        .with_min_inner_size([900.0, 600.0]);
+    // The attached picture is also the window's icon (title bar and
+    // taskbar button), so the program is recognisable at a glance.
+    if let Some((rgba, width, height)) = logo_pixels() {
+        viewport = viewport.with_icon(egui::IconData { rgba, width, height });
+    }
+    if screenshot_mode {
+        viewport = viewport.with_active(false);
+        #[cfg(target_os = "windows")]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+    native_options.viewport = viewport;
+    #[cfg(target_os = "macos")]
+    if screenshot_mode {
+        native_options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_activate_ignoring_other_apps(false);
+        }));
+    }
+
+    let app = App::new(args.screenshot.clone(), args.test_browse, args.test_settings, args.test_presets, args.test_atmos, args.test_disc, args.test_splitter, args.test_demux, args.test_about);
+    eframe::run_native(
+        "ChimeraCraft",
+        native_options,
+        Box::new(move |cc| {
+            let mut style = (*cc.egui_ctx.style()).clone();
+            style.spacing.item_spacing = Vec2::new(4.0, 2.0);
+            style.spacing.button_padding = Vec2::new(6.0, 2.0);
+            // Selection (drop-down) boxes keep a generous minimum width
+            // so their arrow sits at the right-hand side of the box,
+            // clear of the selected words instead of right against (or
+            // over) them. Individual combos may set a wider width.
+            style.spacing.combo_width = 220.0;
+            cc.egui_ctx.set_style(style);
+            // No forced theme here: eframe has already applied the OS
+            // light/dark theme, and the panels follow it via the palette.
+            Box::new(app)
+        }),
+    )
+}
+
+impl eframe::App for App {
+    /// The whole window is see-through, not just its dialogs: the window
+    /// background is fully transparent and every panel, menu bar, toolbar
+    /// and dialog paints its own 70% fill on top (see UI_ALPHA). eframe's
+    /// default clear colour is a mostly opaque dark grey, which made the
+    /// program's body look solid.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let pal = active_palette(ctx);
+        // Whole screen in TARDIS blue, dialogs and popups included.
+        ctx.set_visuals(tardis_visuals(&pal));
+        // ---- screenshot mode ----
+        if self.screenshot_path.is_some() {
+            self.frame_count += 1;
+            let images: Vec<Arc<egui::ColorImage>> = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| {
+                        if let egui::Event::Screenshot { image, .. } = e {
+                            Some(image.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            });
+            for img in &images {
+                if let Some(path) = &self.screenshot_path {
+                    if save_color_image(img, path) {
+                        std::process::exit(0);
+                    }
+                }
+            }
+            if self.frame_count >= 120 && !self.shot_requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                self.shot_requested = true;
+            }
+            ctx.request_repaint();
+        }
+
+        let dt = ctx.input(|i| i.predicted_dt).min(0.25);
+
+        // ---- start-up splash: the cat turns into the dog ----
+        if !self.splash_done {
+            self.splash_time += dt;
+            let skipped = ctx.input(|i| {
+                i.pointer.any_click()
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+            });
+            // The splash shows the picture the person attached for it.
+            if self.splash_texture.is_none() {
+                if let Some((rgba, w, h)) = splash_logo_pixels() {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [w as usize, h as usize],
+                        &rgba,
+                    );
+                    self.splash_texture = Some(ctx.load_texture(
+                        "splash-picture",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(pal.bg))
+                .show(ctx, |ui| {
+                    draw_splash(ui, &pal, self.splash_time, self.splash_texture.as_ref())
+                });
+            if skipped || self.splash_time >= SPLASH_TOTAL {
+                self.splash_done = true;
+            }
+            // Keep drawing while the animation plays (the window may not
+            // have focus), then the normal screen appears next frame.
+            ctx.request_repaint();
+            return;
+        }
+
+        self.tick_encoding(dt);
+        self.tick_file_search();
+        self.tick_splitter();
+        if self.search_searching || self.sp_running {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        // Ctrl+F opens the file search (unless a text box is being typed in)
+        let editing_text = ctx.memory(|m| m.focused().is_some());
+        if !editing_text
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F))
+        {
+            self.open_file_search();
+        }
+
+        // ---- dropped files ----
+        let dropped: Vec<PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        for path in dropped {
+            self.add_job_from_path(&path);
+        }
+
+        // ---- delete key removes selected queue row ----
+        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) && self.settings_job.is_none() {
+            self.remove_selected_job();
+        }
+
+
+        // ============ menu bar (follows the OS theme, entries well spaced) ============
+        egui::TopBottomPanel::top("menubar")
+            .exact_height(28.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.title_bg)
+                    .inner_margin(egui::Margin::symmetric(6.0, 3.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 2.0);
+                    ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+                    {
+                        let v = ui.visuals_mut();
+                        v.button_frame = false;
+                        v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                        v.widgets.inactive.bg_stroke = Stroke::NONE;
+                        v.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.menubar_text);
+                        v.widgets.hovered.bg_fill = pal.title_button_hover;
+                        v.widgets.hovered.bg_stroke = Stroke::NONE;
+                        v.widgets.active.bg_fill = pal.title_button_active;
+                        v.widgets.active.bg_stroke = Stroke::NONE;
+                        v.widgets.open.bg_fill = pal.title_button_hover;
+                        v.widgets.open.bg_stroke = Stroke::NONE;
+                    }
+                    let menu_text = |s: &str| egui::RichText::new(s).size(12.5).color(pal.menubar_text);
+                    ui.menu_button(menu_text("File"), |ui| {
+                        if ui.button("Add Source...").clicked() {
+                            self.dlg_source.clear();
+                            self.dlg_output.clear();
+                            self.dlg_error.clear();
+                            self.dlg_format = "H.264 (Legacy)".into();
+                            self.add_source_open = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Browse for Files to Encode...").clicked() {
+                            self.open_browse(0);
+                            ui.close_menu();
+                        }
+                        if ui.button("Search for Files to Encode...").clicked() {
+                            self.open_file_search();
+                            ui.close_menu();
+                        }
+                        if ui.button("Add Watch Folder...").clicked() {
+                            self.wf_path.clear();
+                            self.wf_output.clear();
+                            self.wf_error.clear();
+                            self.add_folder_open = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Path Mapping...").clicked() {
+                            self.show_watch = true;
+                            self.show_path_mapping = true;
+                            self.focused_panel = 4;
+                            ui.close_menu();
+                        }
+                        if ui.button("Muxer (mux, split, join, demux)...").clicked() {
+                            self.open_splitter();
+                            ui.close_menu();
+                        }
+                        if ui.button("Disc / Authoring Export Settings...").clicked() {
+                            let idx = self
+                                .selected_job
+                                .or_else(|| if self.jobs.is_empty() { None } else { Some(0) });
+                            if let Some(idx) = idx {
+                                self.open_settings_for(idx);
+                            }
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Start Queue").clicked() {
+                            self.start_queue();
+                            ui.close_menu();
+                        }
+                        if ui.button("Pause Encoding").clicked() {
+                            self.toggle_pause();
+                            ui.close_menu();
+                        }
+                        if ui.button("Stop Encoding").clicked() {
+                            self.stop_encoding();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                    ui.menu_button(menu_text("Edit"), |ui| {
+                        if ui.button("Remove from Queue").clicked() {
+                            self.remove_selected_job();
+                            ui.close_menu();
+                        }
+                        if ui.button("Duplicate Selected").clicked() {
+                            self.duplicate_selected_job();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Clear Queue").clicked() {
+                            self.stop_encoding();
+                            self.jobs.clear();
+                            self.selected_job = None;
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button(menu_text("Preset"), |ui| {
+                        if ui.button("Apply Selected Preset").clicked() {
+                            if let Some(p) = self.selected_preset {
+                                self.apply_preset_to_selected_job(p);
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Add Custom Preset").clicked() {
+                            self.add_custom_preset();
+                            ui.close_menu();
+                        }
+                        if ui.button("Remove Preset").clicked() {
+                            self.remove_selected_preset();
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button(menu_text("Window"), |ui| {
+                        ui.checkbox(&mut self.show_queue, "Queue");
+                        ui.checkbox(&mut self.show_encoding, "Encoding");
+                        ui.checkbox(&mut self.show_presets, "Preset Browser");
+                        ui.checkbox(&mut self.show_watch, "Watch Folders");
+                        ui.checkbox(&mut self.show_path_mapping, "Path Mapping");
+                    });
+                    ui.menu_button(menu_text("Help"), |ui| {
+                        if ui.button("About ChimeraCraft...").clicked() {
+                            self.about_open = true;
+                            ui.close_menu();
+                        }
+                    });
+                });
+            });
+
+        // ============ main central area ============
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(pal.bg))
+            .show(ctx, |ui| {
+                let full = ui.available_rect_before_wrap();
+                let gap = 2.0;
+                let left_w = full.width() * 0.635;
+                let right_w = full.width() - left_w - gap;
+
+                let left_rect = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
+                let right_rect = Rect::from_min_size(
+                    egui::pos2(full.min.x + left_w + gap, full.min.y),
+                    Vec2::new(right_w, full.height()),
+                );
+
+                // ---- left column split ----
+                let (queue_rect, encoding_rect) = match (self.show_queue, self.show_encoding) {
+                    (true, true) => {
+                        let h = full.height() * 0.585;
+                        (
+                            Rect::from_min_size(left_rect.min, Vec2::new(left_w, h)),
+                            Rect::from_min_size(
+                                egui::pos2(left_rect.min.x, left_rect.min.y + h + gap),
+                                Vec2::new(left_w, full.height() - h - gap),
+                            ),
+                        )
+                    }
+                    (true, false) => (left_rect, Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0))),
+                    (false, true) => (Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)), left_rect),
+                    (false, false) => (
+                        Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)),
+                        Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)),
+                    ),
+                };
+                // ---- right column split ----
+                let (preset_rect, watch_rect) = match (self.show_presets, self.show_watch) {
+                    (true, true) => {
+                        // Shorter Preset Browser when Path Mapping shares
+                        // the bottom-right corner with Watch Folders.
+                        let h = full.height() * if self.show_path_mapping { 0.735 } else { 0.812 };
+                        (
+                            Rect::from_min_size(right_rect.min, Vec2::new(right_w, h)),
+                            Rect::from_min_size(
+                                egui::pos2(right_rect.min.x, right_rect.min.y + h + gap),
+                                Vec2::new(right_w, full.height() - h - gap),
+                            ),
+                        )
+                    }
+                    (true, false) => (right_rect, Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0))),
+                    (false, true) => (Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)), right_rect),
+                    (false, false) => (
+                        Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)),
+                        Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)),
+                    ),
+                };
+
+                // Bottom-right corner: Watch Folders on top, Path Mapping
+                // below it (when both are showing).
+                let (watch_rect, path_rect) = if self.show_watch && self.show_path_mapping {
+                    let wh = watch_rect.height() * 0.52;
+                    (
+                        Rect::from_min_size(watch_rect.min, Vec2::new(watch_rect.width(), wh)),
+                        Rect::from_min_size(
+                            egui::pos2(watch_rect.min.x, watch_rect.min.y + wh + gap),
+                            Vec2::new(watch_rect.width(), watch_rect.height() - wh - gap),
+                        ),
+                    )
+                } else {
+                    (watch_rect, Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)))
+                };
+
+                // backgrounds + borders first
+                if self.show_queue {
+                    draw_panel_frame(ui, queue_rect, self.focused_panel == 0, &pal);
+                }
+                if self.show_encoding {
+                    draw_panel_frame(ui, encoding_rect, self.focused_panel == 1, &pal);
+                }
+                if self.show_presets {
+                    draw_panel_frame(ui, preset_rect, self.focused_panel == 2, &pal);
+                }
+                if self.show_watch {
+                    draw_panel_frame(ui, watch_rect, self.focused_panel == 3, &pal);
+                }
+                if self.show_watch && self.show_path_mapping {
+                    draw_panel_frame(ui, path_rect, self.focused_panel == 4, &pal);
+                }
+
+                // ================= QUEUE =================
+                if self.show_queue {
+                    if tab_strip(ui, queue_rect, "Queue", self.focused_panel == 0, &pal) {
+                        self.show_queue = false;
+                    }
+                    let content = Rect::from_min_max(
+                        egui::pos2(queue_rect.min.x + 2.0, queue_rect.min.y + 21.0),
+                        egui::pos2(queue_rect.max.x - 2.0, queue_rect.max.y - 2.0),
+                    );
+                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
+                    // toolbar
+                    child.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 1.0);
+                        if toolbar_button(ui, "+", "Add Source", true, &pal).clicked() {
+                            self.dlg_source.clear();
+                            self.dlg_output.clear();
+                            self.dlg_error.clear();
+                            self.dlg_format = "H.264 (Legacy)".into();
+                            self.add_source_open = true;
+                        }
+                        if toolbar_button(ui, "···", "Add Source (menu)", true, &pal).clicked() {
+                            self.add_source_open = true;
+                        }
+                        if toolbar_button(ui, "−", "Remove from Queue", self.selected_job.is_some(), &pal).clicked() {
+                            self.remove_selected_job();
+                        }
+                        if toolbar_button(ui, "Duplicate", "Duplicate the selected source", self.selected_job.is_some(), &pal).clicked() {
+                            self.duplicate_selected_job();
+                        }
+                        if toolbar_button(ui, "Browse Files...", "Open a folder and click files to add them (traditional open-folder way)", true, &pal).clicked() {
+                            self.open_browse(0);
+                        }
+                        if toolbar_button(ui, "Search Files", "Search the computer for files to encode (Ctrl+F)", true, &pal).clicked() {
+                            self.open_file_search();
+                        }
+                        if toolbar_button(ui, "Muxer", "Mux tracks tsMuxer-style, split a file into numbered parts, join parts back into one file, or combine a separate video file and sound file — stream copy, nothing is re-encoded", true, &pal).clicked() {
+                            self.open_splitter();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.queue_filter)
+                                .desired_width(120.0)
+                                .hint_text("Filter queue"),
+                        );
+                        if !self.queue_filter.is_empty() {
+                            if toolbar_button(ui, "x", "Clear the queue filter", true, &pal).clicked() {
+                                self.queue_filter.clear();
+                            }
+                        }
+                        // spacer to the right side
+                        let avail = ui.available_width();
+                        ui.add_space((avail - 330.0).max(0.0));
+                        ui.checkbox(&mut self.auto_encode, egui::RichText::new("Auto-Encode Watch Folders").size(11.0).color(pal.text));
+                        let stop_enabled = self.is_encoding();
+                        let stop_btn = egui::Button::new(egui::RichText::new("■").size(10.0).color(if stop_enabled {
+                            if pal.dark { Color32::from_rgb(0xe0, 0x6a, 0x5a) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) }
+                        } else {
+                            pal.muted
+                        }))
+                        .fill(pal.button_bg)
+                        .stroke(Stroke::new(1.0, pal.border));
+                        if ui.add_enabled(stop_enabled, stop_btn).on_hover_text("Stop Encoding").clicked() {
+                            self.stop_encoding();
+                        }
+                        let start_enabled = !self.is_encoding() && self.jobs.iter().any(|j| j.status == "Ready");
+                        let start_btn = egui::Button::new(egui::RichText::new("▶").size(11.0).color(if start_enabled {
+                            Color32::WHITE
+                        } else {
+                            pal.muted
+                        }))
+                        .fill(if start_enabled {
+                            pal.green
+                        } else {
+                            pal.button_bg
+                        })
+                        .stroke(Stroke::new(1.0, pal.border));
+                        if ui.add_enabled(start_enabled, start_btn).on_hover_text("Start Queue").clicked() {
+                            self.start_queue();
+                        }
+                    });
+
+                    // table header
+                    let header_rect = Rect::from_min_size(content.min + Vec2::new(0.0, 24.0), Vec2::new(content.width(), 19.0));
+                    table_header(
+                        ui,
+                        header_rect,
+                        &[("Format", 0.005), ("Preset", 0.115), ("Output File", 0.39), ("Status", 0.775)],
+                        &pal,
+                    );
+
+                    // rows
+                    let rows_rect = Rect::from_min_max(
+                        egui::pos2(content.min.x, header_rect.max.y + 1.0),
+                        egui::pos2(content.max.x, content.max.y),
+                    );
+                    let mut rows_ui = ui.child_ui(rows_rect, egui::Layout::top_down(egui::Align::LEFT));
+                    let w = rows_rect.width();
+                    let queue_query = self.queue_filter.trim().to_lowercase();
+                    let jobs_snapshot: Vec<(usize, Job)> = self
+                        .jobs
+                        .iter()
+                        .cloned()
+                        .enumerate()
+                        .filter(|(_, j)| {
+                            queue_query.is_empty()
+                                || j.source.to_lowercase().contains(&queue_query)
+                                || j.output.to_lowercase().contains(&queue_query)
+                                || j.format.to_lowercase().contains(&queue_query)
+                                || j.preset.to_lowercase().contains(&queue_query)
+                                || j.status.to_lowercase().contains(&queue_query)
+                        })
+                        .collect();
+                    let queue_filtered = !queue_query.is_empty();
+                    let mut clicked_job: Option<usize> = None;
+                    let mut settings_for: Option<usize> = None;
+                    let mut focus_queue = false;
+                    egui::ScrollArea::vertical()
+                        .id_source("queue_scroll")
+                        .auto_shrink([false, false])
+                        .show(&mut rows_ui, |ui| {
+                            if jobs_snapshot.is_empty() {
+                                ui.add_space(18.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space((w - 380.0).max(0.0) / 2.0);
+                                    ui.label(
+                                        egui::RichText::new(if queue_filtered {
+                                            "No queued files match your filter."
+                                        } else {
+                                            "Queue is empty. Click + to add a source, drag a file here, or click Search Files."
+                                        })
+                                            .size(11.5)
+                                            .color(pal.muted),
+                                    );
+                                });
+                            }
+                            for (idx, job) in &jobs_snapshot {
+                                let idx = *idx;
+                                let row_h = 19.0;
+                                let (rect1, resp1) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
+                                let painter = ui.painter().clone();
+                                if Some(idx) == self.selected_job {
+                                    painter.rect_filled(
+                                        Rect::from_min_size(rect1.min, Vec2::new(w, row_h)),
+                                        0.0,
+                                        pal.selected_bg,
+                                    );
+                                }
+                                draw_disclosure(&painter, egui::pos2(rect1.min.x + 10.0, rect1.min.y + row_h / 2.0), true, pal.muted);
+                                // help "?" badge
+                                let badge_c = egui::pos2(rect1.min.x + 30.0, rect1.min.y + row_h / 2.0);
+                                painter.circle_stroke(badge_c, 7.0, Stroke::new(1.0, pal.muted));
+                                painter.text(badge_c, Align2::CENTER_CENTER, "?", FontId::proportional(10.0), pal.text);
+                                paint_text(
+                                    &painter,
+                                    egui::pos2(rect1.min.x + 44.0, rect1.min.y + row_h / 2.0),
+                                    &file_name(&job.source),
+                                    11.5,
+                                    pal.text,
+                                );
+                                if resp1.clicked() {
+                                    clicked_job = Some(idx);
+                                    focus_queue = true;
+                                }
+                                if resp1.double_clicked() {
+                                    settings_for = Some(idx);
+                                }
+
+                                let (rect2, resp2) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
+                                let painter2 = ui.painter().clone();
+                                if Some(idx) == self.selected_job {
+                                    painter2.rect_filled(
+                                        Rect::from_min_size(rect2.min, Vec2::new(w, row_h)),
+                                        0.0,
+                                        pal.selected_bg,
+                                    );
+                                }
+                                let mid_y = rect2.min.y + row_h / 2.0;
+                                let fmt_x = rect2.min.x + 38.0;
+                                draw_disclosure(&painter2, egui::pos2(rect2.min.x + 8.0, mid_y), true, pal.muted);
+                                let preset_x = rect2.min.x + w * 0.115 + 4.0;
+                                let out_x = rect2.min.x + w * 0.39 + 4.0;
+                                // Selection arrows sit at the right-hand
+                                // side of their column, clear of the words:
+                                // the format/preset text is shortened to
+                                // fit before its arrow, never underneath it
+                                // (or underneath the next column's words).
+                                // About 5.4 px per character at 11px.
+                                let fmt_chars = (((preset_x - 18.0) - fmt_x) / 5.4).floor().max(4.0) as usize;
+                                let fmt_shown = short_text(&job.format, fmt_chars);
+                                let fmt_rect = Rect::from_min_size(egui::pos2(fmt_x, rect2.min.y + 2.0), Vec2::new((preset_x - fmt_x).max(20.0), 15.0));
+                                paint_text(&painter2, egui::pos2(fmt_x, mid_y), &fmt_shown, 11.0, pal.link);
+                                draw_disclosure(&painter2, egui::pos2(preset_x - 9.0, mid_y), true, pal.link);
+                                let preset_chars = (((out_x - 18.0) - preset_x) / 5.4).floor().max(4.0) as usize;
+                                let preset_shown = short_text(&job.preset, preset_chars);
+                                let preset_rect = Rect::from_min_size(egui::pos2(preset_x, rect2.min.y + 2.0), Vec2::new((out_x - preset_x).max(20.0), 15.0));
+                                paint_text(&painter2, egui::pos2(preset_x, mid_y), &preset_shown, 11.0, pal.link);
+                                draw_disclosure(&painter2, egui::pos2(out_x - 9.0, mid_y), true, pal.link);
+                                let out_rect = Rect::from_min_size(egui::pos2(out_x, rect2.min.y + 2.0), Vec2::new(w * 0.37, 15.0));
+                                paint_text(&painter2, egui::pos2(out_x, mid_y), &job.output, 11.0, pal.link);
+                                let status_x = rect2.min.x + w * 0.775 + 4.0;
+                                paint_text(&painter2, egui::pos2(status_x, mid_y), &job.status, 11.0, pal.muted);
+                                // underline for the link-like cells
+                                let ul = Stroke::new(1.0, pal.link);
+                                painter2.line_segment([egui::pos2(preset_x, rect2.min.y + 15.0), egui::pos2(preset_x + preset_shown.len() as f32 * 5.35, rect2.min.y + 15.0)], ul);
+                                painter2.line_segment([egui::pos2(out_x, rect2.min.y + 15.0), egui::pos2(out_x + job.output.len() as f32 * 5.35, rect2.min.y + 15.0)], ul);
+                                if resp2.clicked() {
+                                    clicked_job = Some(idx);
+                                    focus_queue = true;
+                                }
+                                let fmt_resp = ui.interact(fmt_rect, ui.id().with(("fmt", idx)), Sense::click());
+                                let preset_resp = ui.interact(preset_rect, ui.id().with(("preset", idx)), Sense::click());
+                                let out_resp = ui.interact(out_rect, ui.id().with(("out", idx)), Sense::click());
+                                if fmt_resp.clicked() || preset_resp.clicked() || out_resp.clicked() {
+                                    clicked_job = Some(idx);
+                                    settings_for = Some(idx);
+                                }
+                                let _ = resp2;
+                            }
+                        });
+                    if let Some(idx) = clicked_job {
+                        self.selected_job = Some(idx);
+                    }
+                    if focus_queue {
+                        self.focused_panel = 0;
+                    }
+                    if let Some(idx) = settings_for {
+                        self.open_settings_for(idx);
+                    }
+                }
+
+                // ================= ENCODING =================
+                if self.show_encoding {
+                    if tab_strip(ui, encoding_rect, "Encoding", self.focused_panel == 1, &pal) {
+                        self.show_encoding = false;
+                    }
+                    let content = Rect::from_min_max(
+                        egui::pos2(encoding_rect.min.x + 6.0, encoding_rect.min.y + 21.0),
+                        egui::pos2(encoding_rect.max.x - 6.0, encoding_rect.max.y - 6.0),
+                    );
+                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
+                    if let Some(idx) = self.current {
+                        if let Some(job) = self.jobs.get(idx).cloned() {
+                            child.label(egui::RichText::new(file_name(&job.source)).strong().color(pal.text));
+                            child.label(
+                                egui::RichText::new(format!(
+                                    "{}  •  {}  •  {}x{}  •  {}/s  •  {} {}",
+                                    job.format, job.preset, job.width, job.height, job.bitrate_kbps, job.audio_codec, job.audio_channels
+                                ))
+                                .size(11.0)
+                                .color(pal.muted),
+                            );
+                            child.add_space(6.0);
+                            // progress bar
+                            let bar_w = content.width().min(560.0);
+                            let (bar_rect, _) = child.allocate_exact_size(Vec2::new(bar_w, 16.0), Sense::hover());
+                            let painter = child.painter().clone();
+                            painter.rect_filled(bar_rect, 2.0, if pal.dark { Color32::from_rgb(0x1c, 0x1c, 0x1c) } else { Color32::from_rgb(0xff, 0xff, 0xff) });
+                            painter.rect_stroke(bar_rect, 2.0, Stroke::new(1.0, pal.border));
+                            let filled_w = bar_w * self.progress.clamp(0.0, 1.0);
+                            if filled_w > 2.0 {
+                                painter.rect_filled(
+                                    Rect::from_min_size(bar_rect.min + Vec2::new(1.0, 1.0), Vec2::new(filled_w - 2.0, 14.0)),
+                                    2.0,
+                                    pal.green,
+                                );
+                            }
+                            let pct = (self.progress * 100.0) as u32;
+                            child.label(
+                                egui::RichText::new(format!(
+                                    "{}%{}",
+                                    pct,
+                                    if self.paused { "  (Paused)" } else { "" }
+                                ))
+                                .size(11.5)
+                                .color(pal.text),
+                            );
+                            child.add_space(2.0);
+                            let (elapsed_s, remaining_s) = if self.progress > 0.001 {
+                                let total = self.elapsed / self.progress.max(0.001);
+                                (self.elapsed, (total - self.elapsed).max(0.0))
+                            } else {
+                                (self.elapsed, 0.0)
+                            };
+                            child.horizontal(|ui| {
+                                ui.label(egui::RichText::new(format!("Elapsed: {}", fmt_time(elapsed_s))).size(11.0).color(pal.muted));
+                                ui.add_space(18.0);
+                                ui.label(egui::RichText::new(format!("Remaining: {}", fmt_time(remaining_s))).size(11.0).color(pal.muted));
+                                ui.add_space(18.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Output: {}",
+                                        file_name(&job.output)
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.muted),
+                                );
+                            });
+                            if !self.ffmpeg_available || self.simulated {
+                                child.add_space(2.0);
+                                child.label(
+                                    egui::RichText::new("Preview mode: install ffmpeg to convert files for real.")
+                                        .size(10.5)
+                                        .color(pal.muted),
+                                );
+                            }
+                            child.add_space(8.0);
+                            child.horizontal(|ui| {
+                                if small_button(ui, if self.paused { "Resume" } else { "Pause" }, "Pause or resume encoding", &pal).clicked() {
+                                    self.toggle_pause();
+                                }
+                                if small_button(ui, "Stop", "Stop encoding this job", &pal).clicked() {
+                                    self.stop_encoding();
+                                }
+                            });
+                            ctx.request_repaint_after(Duration::from_millis(80));
+                        }
+                    } else {
+                        // pill in the upper-middle of the panel, like the original
+                        let center = egui::pos2(
+                            content.center().x,
+                            content.min.y + content.height() * 0.17,
+                        );
+                        pill_text(ui, center, "Not currently encoding.", &pal);
+                    }
+                }
+
+                // ================= PRESET BROWSER =================
+                if self.show_presets {
+                    if tab_strip(ui, preset_rect, "Preset Browser", self.focused_panel == 2, &pal) {
+                        self.show_presets = false;
+                    }
+                    let content = Rect::from_min_max(
+                        egui::pos2(preset_rect.min.x + 2.0, preset_rect.min.y + 21.0),
+                        egui::pos2(preset_rect.max.x - 2.0, preset_rect.max.y - 2.0),
+                    );
+                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
+                    // toolbar
+                    child.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 1.0);
+                        if toolbar_button(ui, "+", "Add Custom Preset", true, &pal).clicked() {
+                            self.add_custom_preset();
+                        }
+                        let can_remove = self
+                            .selected_preset
+                            .and_then(|i| self.preset_rows.get(i))
+                            .map(|r| r.user_owned)
+                            .unwrap_or(false);
+                        if toolbar_button(ui, "−", "Remove Preset", can_remove, &pal).clicked() {
+                            self.remove_selected_preset();
+                        }
+                        if toolbar_button(ui, "Duplicate", "Duplicate the selected preset", self.selected_preset.is_some(), &pal).clicked() {
+                            self.add_custom_preset();
+                        }
+                        if toolbar_button(ui, "Import", "Import Preset", true, &pal).clicked() {
+                            // no file picker: importing selects the first user area; kept as a visible affordance
+                            self.focused_panel = 2;
+                        }
+                        // search box
+                        let avail = ui.available_width();
+                        let search_w = (avail - 130.0).clamp(70.0, 260.0);
+                        ui.add_space((avail - search_w - 105.0).max(0.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.preset_search)
+                                .desired_width(search_w)
+                                .hint_text("Search presets"),
+                        );
+                        let can_apply = self
+                            .selected_preset
+                            .and_then(|i| self.preset_rows.get(i))
+                            .map(|r| !r.format.is_empty())
+                            .unwrap_or(false)
+                            && self.selected_job.is_some();
+                        let resp = ui.add_enabled(
+                            can_apply,
+                            egui::Button::new(egui::RichText::new("Apply Preset").size(11.0).color(if can_apply { pal.text } else { pal.muted }))
+                                .fill(pal.button_bg)
+                                .stroke(Stroke::new(1.0, pal.border)),
+                        );
+                        if resp.clicked() {
+                            if let Some(p) = self.selected_preset {
+                                self.apply_preset_to_selected_job(p);
+                            }
+                        }
+                    });
+
+                    let pw = content.width();
+                    let header_rect = Rect::from_min_size(content.min + Vec2::new(0.0, 24.0), Vec2::new(pw, 19.0));
+                    table_header(
+                        ui,
+                        header_rect,
+                        &[("Preset Name", 0.01), ("Format", 0.44), ("Frame Size", 0.675), ("Frame Rate", 0.80)],
+                        &pal,
+                    );
+                    // sort arrow over the header (decorative, like original)
+                    {
+                        let c = egui::pos2(header_rect.min.x + pw * 0.415, header_rect.center().y);
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(c.x - 4.0, c.y + 2.5),
+                                egui::pos2(c.x + 4.0, c.y + 2.5),
+                                egui::pos2(c.x, c.y - 2.5),
+                            ],
+                            pal.muted,
+                            Stroke::NONE,
+                        ));
+                    }
+
+                    let rows_rect = Rect::from_min_max(
+                        egui::pos2(content.min.x, header_rect.max.y + 1.0),
+                        egui::pos2(content.max.x, content.max.y - 2.0),
+                    );
+                    let mut rows_ui = ui.child_ui(rows_rect, egui::Layout::top_down(egui::Align::LEFT));
+                    let searching = !self.preset_search.trim().is_empty();
+                    let query = self.preset_search.trim().to_lowercase();
+                    let rows_snapshot = self.preset_rows.clone();
+                    let mut toggle_idx: Option<usize> = None;
+                    let mut select_idx: Option<usize> = None;
+                    let mut apply_idx: Option<usize> = None;
+                    let mut skip_below: Option<u8> = None;
+                    egui::ScrollArea::vertical()
+                        .id_source("preset_scroll")
+                        .auto_shrink([false, false])
+                        .show(&mut rows_ui, |ui| {
+                            for (idx, row) in rows_snapshot.iter().enumerate() {
+                                if searching {
+                                    if row.kind == RowKind::Group
+                                        || !row.name.to_lowercase().contains(&query)
+                                    {
+                                        continue;
+                                    }
+                                } else if let Some(depth) = skip_below {
+                                    if row.level > depth {
+                                        continue;
+                                    } else {
+                                        skip_below = None;
+                                    }
+                                }
+                                let row_h = 19.0;
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(pw, row_h), Sense::click());
+                                let painter = ui.painter().clone();
+                                let selected = Some(idx) == self.selected_preset;
+                                if selected {
+                                    painter.rect_filled(
+                                        Rect::from_min_size(rect.min, Vec2::new(pw, row_h)),
+                                        0.0,
+                                        pal.selected_bg,
+                                    );
+                                }
+                                // row separator
+                                painter.line_segment(
+                                    [egui::pos2(rect.min.x, rect.max.y - 0.5), egui::pos2(rect.max.x, rect.max.y - 0.5)],
+                                    Stroke::new(1.0, pal.faint_line),
+                                );
+                                let indent = 6.0 + row.level as f32 * 16.0;
+                                let mid_y = rect.min.y + row_h / 2.0;
+                                if row.kind == RowKind::Group {
+                                    draw_disclosure(
+                                        &painter,
+                                        egui::pos2(rect.min.x + indent + 5.0, mid_y),
+                                        row.expanded,
+                                        pal.muted,
+                                    );
+                                }
+                                let label_color = if row.kind == RowKind::Group && row.level == 0 {
+                                    pal.text
+                                } else if row.kind == RowKind::Preset || row.kind == RowKind::Leaf {
+                                    pal.text
+                                } else {
+                                    pal.text
+                                };
+                                // small category chip for first-level groups (like the original's icons)
+                                let label_x = if row.kind == RowKind::Group && row.level >= 1 {
+                                    let chip = Rect::from_center_size(
+                                        egui::pos2(rect.min.x + indent + 17.0, mid_y),
+                                        Vec2::new(11.0, 11.0),
+                                    );
+                                    let chip_color = match row.name.as_str() {
+                                        "Audio Only" => Color32::from_rgb(0x7a, 0x9a, 0xa8),
+                                        "Dolby Atmos" => Color32::from_rgb(0xe8, 0xb3, 0x3c),
+                                        "Broadcast" => Color32::from_rgb(0xa8, 0x86, 0x5a),
+                                        "Camera" => Color32::from_rgb(0x8a, 0xa8, 0x7a),
+                                        "Devices" => Color32::from_rgb(0x9a, 0x86, 0xa8),
+                                        "DVD & Blu-ray" => Color32::from_rgb(0xa8, 0x6a, 0x5a),
+                                        "Image Sequence" => Color32::from_rgb(0x6a, 0x8a, 0xb8),
+                                        "Web Video" => Color32::from_rgb(0x5a, 0xa8, 0x9a),
+                                        "Flash" => Color32::from_rgb(0xb8, 0x5a, 0x5a),
+                                        _ => Color32::from_rgb(0x8a, 0x8a, 0x8a),
+                                    };
+                                    painter.rect_filled(chip, 2.0, chip_color);
+                                    rect.min.x + indent + 33.0
+                                } else {
+                                    rect.min.x + indent + 14.0
+                                };
+                                paint_text(
+                                    &painter,
+                                    egui::pos2(label_x, mid_y),
+                                    &row.name,
+                                    11.0,
+                                    label_color,
+                                );
+                                if row.kind == RowKind::Preset && !row.format.is_empty() {
+                                    paint_text(&painter, egui::pos2(rect.min.x + pw * 0.44 + 4.0, mid_y), &row.format, 11.0, pal.muted);
+                                }
+                                if !row.frame_size.is_empty() {
+                                    paint_text(&painter, egui::pos2(rect.min.x + pw * 0.675 + 4.0, mid_y), &row.frame_size, 11.0, pal.muted);
+                                }
+                                if !row.frame_rate.is_empty() {
+                                    paint_text(&painter, egui::pos2(rect.min.x + pw * 0.80 + 4.0, mid_y), &row.frame_rate, 11.0, pal.muted);
+                                }
+                                if !row.bitrate.is_empty() {
+                                    paint_text(&painter, egui::pos2(rect.min.x + pw * 0.915 + 4.0, mid_y), &row.bitrate, 11.0, pal.muted);
+                                }
+                                if resp.clicked() {
+                                    if row.kind == RowKind::Group {
+                                        toggle_idx = Some(idx);
+                                    } else {
+                                        select_idx = Some(idx);
+                                    }
+                                }
+                                if resp.double_clicked() && row.kind != RowKind::Group {
+                                    select_idx = Some(idx);
+                                    apply_idx = Some(idx);
+                                }
+                                if row.kind == RowKind::Group && !row.expanded && !searching {
+                                    skip_below = Some(row.level);
+                                }
+                            }
+                            if searching && self.selected_preset.is_none() {
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("No presets match your search.").size(11.0).color(pal.muted));
+                            }
+                        });
+                    if let Some(idx) = toggle_idx {
+                        if !searching {
+                            self.preset_rows[idx].expanded = !self.preset_rows[idx].expanded;
+                        }
+                        self.selected_preset = Some(idx);
+                        self.focused_panel = 2;
+                    }
+                    if let Some(idx) = select_idx {
+                        self.selected_preset = Some(idx);
+                        self.focused_panel = 2;
+                    }
+                    if let Some(idx) = apply_idx {
+                        self.apply_preset_to_selected_job(idx);
+                    }
+                    let _ = skip_below;
+                }
+
+                // ================= WATCH FOLDERS =================
+                if self.show_watch {
+                    if tab_strip(ui, watch_rect, "Watch Folders", self.focused_panel == 3, &pal) {
+                        self.show_watch = false;
+                    }
+                    let content = Rect::from_min_max(
+                        egui::pos2(watch_rect.min.x + 2.0, watch_rect.min.y + 21.0),
+                        egui::pos2(watch_rect.max.x - 2.0, watch_rect.max.y - 2.0),
+                    );
+                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
+                    child.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 1.0);
+                        if toolbar_button(ui, "+", "Add Folder", true, &pal).clicked() {
+                            self.wf_path.clear();
+                            self.wf_output.clear();
+                            self.wf_error.clear();
+                            self.wf_format = "H.264 (Legacy)".into();
+                            self.wf_preset = "Custom".into();
+                            self.add_folder_open = true;
+                        }
+                        if toolbar_button(ui, "···", "Add Folder (menu)", true, &pal).clicked() {
+                            self.add_folder_open = true;
+                        }
+                        if toolbar_button(ui, "−", "Remove Watch Folder", self.selected_watch.is_some(), &pal).clicked() {
+                            if let Some(i) = self.selected_watch.take() {
+                                if i < self.watch_folders.len() {
+                                    self.watch_folders.remove(i);
+                                }
+                                self.selected_watch = None;
+                            }
+                        }
+                    });
+
+                    let ww = content.width();
+                    let header_rect = Rect::from_min_size(content.min + Vec2::new(0.0, 24.0), Vec2::new(ww, 19.0));
+                    table_header(ui, header_rect, &[("Format", 0.005), ("Preset", 0.185), ("Output Folder", 0.55)], &pal);
+
+                    let rows_rect = Rect::from_min_max(
+                        egui::pos2(content.min.x, header_rect.max.y + 1.0),
+                        egui::pos2(content.max.x, content.max.y - 2.0),
+                    );
+                    if self.watch_folders.is_empty() {
+                        // Sit just under the header when Path Mapping shares
+                        // the corner, so the pill is not covered by it.
+                        let pill_dy = if self.show_path_mapping { 15.0 } else { 34.0 };
+                        let center = egui::pos2(rows_rect.center().x, rows_rect.min.y + pill_dy);
+                        pill_text(
+                            ui,
+                            center,
+                            "To add a Watch Folder, drag a folder here or click the Add Folder button.",
+                            &pal,
+                        );
+                        // make the pill clickable
+                        let pill_rect = Rect::from_center_size(center, Vec2::new(430.0, 24.0));
+                        if ui
+                            .interact(pill_rect, ui.id().with("watch_pill"), Sense::click())
+                            .clicked()
+                        {
+                            self.wf_path.clear();
+                            self.wf_output.clear();
+                            self.wf_error.clear();
+                            self.add_folder_open = true;
+                        }
+                    } else {
+                        let mut rows_ui = ui.child_ui(rows_rect, egui::Layout::top_down(egui::Align::LEFT));
+                        let folders = self.watch_folders.clone();
+                        let mut clicked: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .id_source("watch_scroll")
+                            .auto_shrink([false, false])
+                            .show(&mut rows_ui, |ui| {
+                                for (i, wf) in folders.iter().enumerate() {
+                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ww, 19.0), Sense::click());
+                                    let painter = ui.painter().clone();
+                                    if Some(i) == self.selected_watch {
+                                        painter.rect_filled(rect, 0.0, pal.selected_bg);
+                                    }
+                                    let mid_y = rect.center().y;
+                                    paint_text(&painter, egui::pos2(rect.min.x + 8.0, mid_y), &wf.format, 11.0, pal.text);
+                                    paint_text(&painter, egui::pos2(rect.min.x + ww * 0.185 + 4.0, mid_y), &wf.preset, 11.0, pal.text);
+                                    paint_text(&painter, egui::pos2(rect.min.x + ww * 0.55 + 4.0, mid_y), &wf.output_folder, 11.0, pal.link);
+                                    if resp.clicked() {
+                                        clicked = Some(i);
+                                    }
+                                    if resp.double_clicked() {
+                                        clicked = Some(i);
+                                        self.selected_watch = Some(i);
+                                        self.add_folder_open = true;
+                                    }
+                                }
+                            });
+                        if let Some(i) = clicked {
+                            self.selected_watch = Some(i);
+                            self.focused_panel = 3;
+                        }
+                    }
+                }
+
+                // ================= PATH MAPPING =================
+                if self.show_watch && self.show_path_mapping {
+                    if ui
+                        .interact(path_rect, ui.id().with("path_panel"), Sense::click())
+                        .clicked()
+                    {
+                        self.focused_panel = 4;
+                    }
+                    let path_title = format!("Path Mapping ({})", self.path_mappings.len());
+                    if tab_strip(ui, path_rect, &path_title, self.focused_panel == 4, &pal) {
+                        self.show_path_mapping = false;
+                    }
+                    let content = Rect::from_min_max(
+                        egui::pos2(path_rect.min.x + 4.0, path_rect.min.y + 21.0),
+                        egui::pos2(path_rect.max.x - 4.0, path_rect.max.y - 2.0),
+                    );
+                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
+                    let rules_snapshot = self.path_mappings.clone();
+                    let mut toggle_rule: Option<(usize, bool)> = None;
+                    let mut remove_rule: Option<usize> = None;
+                    let mut add_rule_clicked = false;
+                    if rules_snapshot.is_empty() {
+                        child.label(
+                            egui::RichText::new("No rules yet. Add one below: files and outputs starting with From go to To instead.")
+                                .size(10.5)
+                                .color(pal.muted),
+                        );
+                    }
+                    for (i, rule) in rules_snapshot.iter().enumerate() {
+                        child.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 1.0);
+                            let mut enabled = rule.enabled;
+                            if ui.checkbox(&mut enabled, "").changed() {
+                                toggle_rule = Some((i, enabled));
+                            }
+                            let col = if enabled { pal.link } else { pal.muted };
+                            ui.label(egui::RichText::new(&rule.from).size(11.0).color(col));
+                            ui.label(egui::RichText::new("->").size(11.0).color(pal.muted));
+                            ui.label(egui::RichText::new(&rule.to).size(11.0).color(col));
+                            ui.label(egui::RichText::new(&rule.scope).size(10.0).color(pal.muted));
+                            if ui.small_button("x").on_hover_text("Remove this path mapping").clicked() {
+                                remove_rule = Some(i);
+                            }
+                        });
+                    }
+                    child.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 1.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.path_from_input)
+                                .desired_width(140.0)
+                                .hint_text("From folder (old path)"),
+                        );
+                        ui.label(egui::RichText::new("->").size(11.0).color(pal.muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.path_to_input)
+                                .desired_width(140.0)
+                                .hint_text("To folder (new path)"),
+                        );
+                        let cur_scope = self.path_scope_input.clone();
+                        // Wide enough that the arrow sits at the right
+                        // edge, clear of the words.
+                        egui::ComboBox::from_id_source("path_scope")
+                            .selected_text(cur_scope)
+                            .width(165.0)
+                            .show_ui(ui, |ui| {
+                                for s in PATH_SCOPES {
+                                    ui.selectable_value(&mut self.path_scope_input, s.to_string(), s);
+                                }
+                            });
+                        if ui.small_button("Add").on_hover_text("Add this path mapping").clicked() {
+                            add_rule_clicked = true;
+                        }
+                    });
+                    if !self.path_error.is_empty() {
+                        child.label(
+                            egui::RichText::new(&self.path_error)
+                                .size(10.5)
+                                .color(if pal.dark { Color32::from_rgb(0xff, 0x9a, 0x8a) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) }),
+                        );
+                    } else {
+                        child.label(
+                            egui::RichText::new("Longest matching folder wins. Example: D:\\bbctomb -> D:\\Videos relinks moved files.")
+                                .size(10.0)
+                                .color(pal.muted),
+                        );
+                    }
+                    if let Some((i, en)) = toggle_rule {
+                        if let Some(r) = self.path_mappings.get_mut(i) {
+                            r.enabled = en;
+                        }
+                    }
+                    if let Some(i) = remove_rule {
+                        if i < self.path_mappings.len() {
+                            self.path_mappings.remove(i);
+                        }
+                    }
+                    if add_rule_clicked {
+                        let from = self.path_from_input.trim().to_string();
+                        let to = self.path_to_input.trim().to_string();
+                        if from.is_empty() || to.is_empty() {
+                            self.path_error = "Type a From folder and a To folder first.".into();
+                        } else if from.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(
+                            to.trim_end_matches(['\\', '/']),
+                        ) {
+                            self.path_error = "From and To are the same folder — nothing would change.".into();
+                        } else {
+                            self.path_mappings.push(PathMapping {
+                                from,
+                                to,
+                                scope: self.path_scope_input.clone(),
+                                enabled: true,
+                            });
+                            self.path_from_input.clear();
+                            self.path_to_input.clear();
+                            self.path_error.clear();
+                            self.focused_panel = 4;
+                        }
+                    }
+                }
+            });
+
+        // ============ dialogs ============
+        self.show_add_source_dialog(ctx);
+        self.show_file_search_dialog(ctx);
+        self.show_settings_dialog(ctx);
+        self.show_add_folder_dialog(ctx);
+        self.show_about_dialog(ctx);
+        self.show_browse_dialog(ctx);
+        self.show_splitter_dialog(ctx);
+
+    }
+}
+
+impl App {
+    fn show_add_source_dialog(&mut self, ctx: &egui::Context) {
+        let pal = active_palette(ctx);
+        if !self.add_source_open {
+            return;
+        }
+        let mut open = self.add_source_open;
+        let mut add_clicked = false;
+        let mut sample_clicked = false;
+        let mut search_clicked = false;
+        let mut browse_clicked = false;
+        egui::Window::new("Add Source")
+            .open(&mut open)
+            .fixed_size(Vec2::new(430.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Source file (click Browse to open a folder and click a file, drag a file onto the window, or type the path):").size(12.0));
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.dlg_source)
+                            .desired_width(300.0)
+                            .hint_text(r"C:\Videos\clip.mp4"),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        browse_clicked = true;
+                    }
+                    let _ = resp;
+                });
+                ui.label(
+                    egui::RichText::new("Tip: Browse opens a folder window — double-click folders to go into them, then click a file.")
+                        .size(10.5)
+                        .color(pal.muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Preset format:");
+                    egui::ComboBox::from_id_source("add_fmt")
+                        .selected_text(self.dlg_format.clone())
+                        .width(250.0)
+                        .show_ui(ui, |ui| {
+                            for f in FORMATS {
+                                ui.selectable_value(&mut self.dlg_format, f.to_string(), f);
+                            }
+                        });
+                });
+                if !self.dlg_source.trim().is_empty() {
+                    self.dlg_output = make_output(self.dlg_source.trim(), &self.dlg_format.clone());
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Output file:");
+                    ui.add(egui::TextEdit::singleline(&mut self.dlg_output).desired_width(300.0));
+                });
+                if !self.dlg_error.is_empty() {
+                    ui.label(egui::RichText::new(&self.dlg_error).color(if pal.dark { Color32::from_rgb(0xe0, 0x77, 0x66) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) }).size(11.5));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Add").clicked() {
+                        add_clicked = true;
+                    }
+                    if ui.button("Add Sample Source").clicked() {
+                        sample_clicked = true;
+                    }
+                    if ui.button("Search for Files...").clicked() {
+                        search_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.add_source_open = false;
+                    }
+                });
+            });
+        self.add_source_open = open;
+        if browse_clicked {
+            self.open_browse(1);
+        } else if search_clicked {
+            self.add_source_open = false;
+            self.open_file_search();
+        } else if sample_clicked {
+            self.add_job(
+                r"D:\Videos\Episode 1.mp4".into(),
+                self.dlg_format.clone(),
+                "Custom".into(),
+            );
+            self.add_source_open = false;
+        } else if add_clicked {
+            let src = self.dlg_source.trim().to_string();
+            if src.is_empty() {
+                self.dlg_error = "Please click Browse to open a folder and pick a file, type a file path, or drag a file onto the window.".into();
+            } else {
+                let format = self.dlg_format.clone();
+                let output_override = self.dlg_output.trim().to_string();
+                self.add_job(src.clone(), format.clone(), "Custom".into());
+                if !output_override.is_empty() {
+                    if let Some(last) = self.jobs.last_mut() {
+                        last.output = output_override;
+                    }
+                }
+                self.add_source_open = false;
+            }
+        }
+    }
+
+    fn show_file_search_dialog(&mut self, ctx: &egui::Context) {
+        let pal = active_palette(ctx);
+        if !self.search_open {
+            return;
+        }
+        let mut open = self.search_open;
+        let mut start_search = false;
+        let mut stop_search = false;
+        let mut add_clicked = false;
+        let mut select_all = false;
+        let mut clear_selection = false;
+        let mut quick_folder: Option<String> = None;
+        let mut close_clicked = false;
+        let mut browse_clicked = false;
+        egui::Window::new("Search for Files to Encode")
+            .open(&mut open)
+            .default_size(Vec2::new(690.0, 510.0))
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(
+                    "Find audio and video files on this computer, tick the ones you want, then add them to the queue.",
+                )
+                .size(12.0));
+                ui.add_space(4.0);
+
+                // folder row
+                ui.horizontal(|ui| {
+                    ui.label("Look in:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_folder)
+                            .desired_width(380.0)
+                            .hint_text(r"C:\Users\You\Videos"),
+                    );
+                    if resp.has_focus()
+                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        start_search = true;
+                    }
+                    if ui.button("Up a folder").clicked() {
+                        let cur = self.search_folder.trim().to_string();
+                        if let Some(parent) = Path::new(&cur).parent() {
+                            if !parent.as_os_str().is_empty() {
+                                self.search_folder = parent.to_string_lossy().to_string();
+                            }
+                        }
+                    }
+                    if ui.button("Browse...").clicked() {
+                        browse_clicked = true;
+                    }
+                    if ui.button("Search").clicked() {
+                        start_search = true;
+                    }
+                });
+
+                // quick folders
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Quick folders:").size(11.0).color(pal.muted));
+                    for name in ["Videos", "Documents", "Downloads", "Desktop", "Home"] {
+                        let label = if name == "Home" { "Home" } else { name };
+                        if ui.button(label).clicked() {
+                            quick_folder = Some(if name == "Home" {
+                                home_dir().to_string_lossy().to_string()
+                            } else {
+                                special_folder(name).to_string_lossy().to_string()
+                            });
+                        }
+                    }
+                });
+
+                // name filter
+                ui.horizontal(|ui| {
+                    ui.label("Name contains (optional):");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_text)
+                            .desired_width(300.0)
+                            .hint_text("e.g. episode"),
+                    );
+                    if resp.has_focus()
+                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        start_search = true;
+                    }
+                });
+
+                // options
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_source("search_kind")
+                        .selected_text(SEARCH_KINDS[self.search_kind])
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for (i, label) in SEARCH_KINDS.iter().enumerate() {
+                                ui.selectable_value(&mut self.search_kind, i, *label);
+                            }
+                        });
+                    ui.checkbox(&mut self.search_recursive, "Include subfolders");
+                    ui.checkbox(&mut self.search_hide_queued, "Hide files already in queue");
+                });
+
+                // status line
+                if self.search_searching {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!(
+                            "Searching... found {} files so far.",
+                            self.search_results.len()
+                        ))
+                        .size(11.5)
+                        .color(pal.text));
+                        if ui.button("Stop").clicked() {
+                            stop_search = true;
+                        }
+                    });
+                } else if !self.search_error.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&self.search_error)
+                            .color(if pal.dark { Color32::from_rgb(0xe0, 0x77, 0x66) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) })
+                            .size(11.5),
+                    );
+                } else if self.search_has_searched {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Found {} files.{}",
+                            self.search_results.len(),
+                            if self.search_truncated {
+                                " Showing the first 5000 matches - narrow the folder or name to see the rest."
+                            } else {
+                                ""
+                            }
+                        ))
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("Pick a folder above (or type a name), then click Search.")
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                }
+
+                // selection toolbar
+                let selected_count = self.search_selected_count();
+                ui.horizontal(|ui| {
+                    if ui.button("Select All Shown").clicked() {
+                        select_all = true;
+                    }
+                    if ui.button("Clear Selection").clicked() {
+                        clear_selection = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{} selected", selected_count))
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                });
+
+                // results
+                let visible_files: Vec<FoundFile> = self
+                    .search_visible_indices()
+                    .iter()
+                    .filter_map(|i| self.search_results.get(*i).cloned())
+                    .collect();
+                let selected_snapshot = self.search_selected.clone();
+                let searching_snapshot = self.search_searching;
+                let searched_snapshot = self.search_has_searched;
+                let mut toggles: Vec<String> = Vec::new();
+                let results_width = ui.available_width();
+                egui::ScrollArea::vertical()
+                    .id_source("search_results_scroll")
+                    .max_height(215.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if visible_files.is_empty() {
+                            ui.add_space(14.0);
+                            let msg = if searching_snapshot {
+                                "Searching this folder..."
+                            } else if searched_snapshot {
+                                "No matching files found there. Try a different folder, a shorter name, or a different kind of file."
+                            } else {
+                                "Nothing searched yet. Click Search above to list the media files in that folder."
+                            };
+                            ui.label(egui::RichText::new(msg).size(11.5).color(pal.muted));
+                        }
+                        for (n, f) in visible_files.iter().enumerate() {
+                            let key = f.path.to_string_lossy().to_string();
+                            let is_selected = selected_snapshot.contains(&key);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(results_width, 36.0), Sense::click());
+                            let painter = ui.painter().clone();
+                            if is_selected {
+                                painter.rect_filled(rect, 0.0, pal.selected_bg);
+                            }
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.min.x, rect.max.y - 0.5),
+                                    egui::pos2(rect.max.x, rect.max.y - 0.5),
+                                ],
+                                Stroke::new(1.0, pal.faint_line),
+                            );
+                            // checkbox
+                            let check_rect = Rect::from_min_size(
+                                egui::pos2(rect.min.x + 3.0, rect.center().y - 8.0),
+                                Vec2::new(16.0, 16.0),
+                            );
+                            painter.rect_filled(
+                                check_rect,
+                                2.0,
+                                if is_selected {
+                                    pal.green
+                                } else {
+                                    if pal.dark { Color32::from_rgb(0x1c, 0x1c, 0x1c) } else { Color32::from_rgb(0xff, 0xff, 0xff) }
+                                },
+                            );
+                            painter.rect_stroke(check_rect, 2.0, Stroke::new(1.0, pal.muted));
+                            if is_selected {
+                                let cy = check_rect.center().y;
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(check_rect.min.x + 3.0, cy + 0.5),
+                                        egui::pos2(check_rect.center().x, cy + 3.5),
+                                    ],
+                                    Stroke::new(1.6, Color32::WHITE),
+                                );
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(check_rect.center().x, cy + 3.5),
+                                        egui::pos2(check_rect.max.x - 3.0, cy - 4.5),
+                                    ],
+                                    Stroke::new(1.6, Color32::WHITE),
+                                );
+                            }
+                            // size / date on the right
+                            let meta = if f.modified.is_empty() {
+                                fmt_size(f.size)
+                            } else {
+                                format!("{}   {}", fmt_size(f.size), f.modified)
+                            };
+                            painter.text(
+                                egui::pos2(rect.max.x - 6.0, rect.min.y + 10.0),
+                                Align2::RIGHT_CENTER,
+                                &meta,
+                                FontId::proportional(10.0),
+                                pal.muted,
+                            );
+                            // name + folder
+                            paint_text(
+                                &painter,
+                                egui::pos2(rect.min.x + 26.0, rect.min.y + 10.0),
+                                &f.name,
+                                11.5,
+                                pal.text,
+                            );
+                            paint_text(
+                                &painter,
+                                egui::pos2(rect.min.x + 26.0, rect.min.y + 26.0),
+                                &f.folder,
+                                10.0,
+                                pal.muted,
+                            );
+                            let check_resp = ui.interact(
+                                check_rect,
+                                ui.id().with(("search_check", n)),
+                                Sense::click(),
+                            );
+                            if check_resp.clicked() {
+                                toggles.push(key.clone());
+                            } else if resp.clicked() {
+                                toggles.push(key.clone());
+                            }
+                        }
+                    });
+                for key in toggles {
+                    if self.search_selected.contains(&key) {
+                        self.search_selected.remove(&key);
+                    } else {
+                        self.search_selected.insert(key);
+                    }
+                }
+
+                ui.add_space(6.0);
+                // format + actions
+                ui.horizontal(|ui| {
+                    ui.label("Add as:");
+                    let cur = self.search_format.clone();
+                    egui::ComboBox::from_id_source("search_fmt")
+                        .selected_text(cur)
+                        .width(250.0)
+                        .show_ui(ui, |ui| {
+                            for fmt in FORMATS {
+                                ui.selectable_value(&mut self.search_format, fmt.to_string(), fmt);
+                            }
+                        });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let can_add = selected_count > 0 && !self.search_searching;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(format!("Add Selected to Queue ({})", selected_count))
+                            .size(12.0)
+                            .color(if can_add { pal.text } else { pal.muted }),
+                    )
+                    .fill(if can_add {
+                        pal.green
+                    } else {
+                        pal.button_bg
+                    })
+                    .stroke(Stroke::new(1.0, pal.border));
+                    if ui.add_enabled(can_add, btn).clicked() {
+                        add_clicked = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Tip: tick a file, or click its row, then Add Selected to Queue. Files already in the queue are skipped.")
+                        .size(10.5)
+                        .color(pal.muted),
+                );
+            });
+        self.search_open = open && !close_clicked;
+        if !self.search_open {
+            self.stop_file_search();
+        }
+        if let Some(folder) = quick_folder {
+            self.search_folder = folder;
+            start_search = true;
+        }
+        if select_all {
+            for i in self.search_visible_indices() {
+                if let Some(f) = self.search_results.get(i) {
+                    self.search_selected
+                        .insert(f.path.to_string_lossy().to_string());
+                }
+            }
+        }
+        if clear_selection {
+            self.search_selected.clear();
+        }
+        if stop_search {
+            self.stop_file_search();
+        }
+        if browse_clicked {
+            self.open_browse(3);
+        }
+        if start_search {
+            self.start_file_search();
+        }
+        if add_clicked {
+            self.add_selected_search_results();
+        }
+    }
+
+    fn show_browse_dialog(&mut self, ctx: &egui::Context) {
+        let pal = active_palette(ctx);
+        if !self.browse_open {
+            return;
+        }
+        let mut open = self.browse_open;
+        let current_before = self.browse_current.clone();
+        let kind_before = self.browse_kind;
+        let folders_snapshot = self.browse_folders.clone();
+        let files_snapshot = self.browse_files.clone();
+        let selected_snapshot = self.browse_selected.clone();
+        let selected_folder_snapshot = self.browse_selected_folder.clone();
+        let error_snapshot = self.browse_error.clone();
+        let back_enabled = !self.browse_back.is_empty();
+        let fwd_enabled = !self.browse_forward.is_empty();
+        let can_up = !self.browse_current.trim().is_empty();
+        let mode = self.browse_mode;
+        let heading = match mode {
+            1 => "Open a folder, then click a file to use as the source.",
+            2 => "Open the folder you want to watch, then choose it.",
+            3 => "Open the folder you want to search, then choose it.",
+            _ => "Open a folder by double-clicking it, then click files to tick them.",
+        };
+        let primary_label = match mode {
+            1 => format!("Open Selected File ({})", selected_snapshot.len()),
+            2 => "Choose This Folder".to_string(),
+            3 => "Search in This Folder".to_string(),
+            _ => format!("Add Selected to Queue ({})", selected_snapshot.len()),
+        };
+        let can_confirm = match mode {
+            2 | 3 => !current_before.trim().is_empty(),
+            _ => !selected_snapshot.is_empty(),
+        };
+
+        let mut nav_target: Option<String> = None;
+        let mut back_click = false;
+        let mut fwd_click = false;
+        let mut up_click = false;
+        let mut address_go = false;
+        let mut confirm_click = false;
+        let mut cancel_click = false;
+        let mut filter_changed = false;
+        let mut toggle_file: Option<String> = None;
+        let mut select_folder: Option<String> = None;
+        let mut double_folder: Option<String> = None;
+        let mut double_file: Option<String> = None;
+
+        egui::Window::new("Open")
+            .open(&mut open)
+            .default_size(Vec2::new(750.0, 540.0))
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(heading).size(12.0));
+                ui.add_space(4.0);
+
+                // back / forward / up + address bar
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(back_enabled, egui::Button::new("< Back"))
+                        .clicked()
+                    {
+                        back_click = true;
+                    }
+                    if ui
+                        .add_enabled(fwd_enabled, egui::Button::new("Forward >"))
+                        .clicked()
+                    {
+                        fwd_click = true;
+                    }
+                    if ui
+                        .add_enabled(can_up, egui::Button::new("^ Up one level"))
+                        .clicked()
+                    {
+                        up_click = true;
+                    }
+                    ui.label("Address:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.browse_current)
+                            .desired_width(360.0)
+                            .hint_text("Click a folder on the left, or double-click one below"),
+                    );
+                    if resp.has_focus()
+                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        address_go = true;
+                    }
+                });
+
+                // clickable breadcrumb path
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Folder:").size(11.0).color(pal.muted));
+                    if ui.button("This PC").clicked() {
+                        nav_target = Some(String::new());
+                    }
+                    for anc in path_ancestors_list(&current_before) {
+                        ui.label(egui::RichText::new(">").size(11.0).color(pal.muted));
+                        let label = anc
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| anc.to_string_lossy().to_string());
+                        let target = anc.to_string_lossy().to_string();
+                        if ui.button(label).clicked() {
+                            nav_target = Some(target);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+
+                // quick folders + drives (click to jump there)
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Quick folders:").size(11.0).color(pal.muted));
+                    for name in [
+                        "Home", "Desktop", "Documents", "Downloads", "Pictures", "Videos",
+                        "Music",
+                    ] {
+                        let path = if name == "Home" {
+                            home_dir()
+                        } else {
+                            special_folder(name)
+                        };
+                        if !path.is_dir() {
+                            continue;
+                        }
+                        let target = path.to_string_lossy().to_string();
+                        if ui.button(name).clicked() {
+                            nav_target = Some(target);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Drives:").size(11.0).color(pal.muted));
+                    if ui.button("This PC").clicked() {
+                        nav_target = Some(String::new());
+                    }
+                    for drive in list_drives() {
+                        let label = drive.to_string_lossy().to_string();
+                        let target = label.clone();
+                        if ui.button(label).clicked() {
+                            nav_target = Some(target);
+                        }
+                    }
+                });
+
+                // header row for the folder/file list
+                let list_w = ui.available_width();
+                let (header_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(list_w, 19.0), Sense::hover());
+                let painter = ui.painter().clone();
+                painter.rect_filled(header_rect, 0.0, pal.header_bg);
+                paint_text(
+                    &painter,
+                    egui::pos2(header_rect.min.x + 44.0, header_rect.center().y),
+                    "Name",
+                    11.0,
+                    pal.muted,
+                );
+                painter.text(
+                    egui::pos2(header_rect.max.x - 170.0, header_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "Size",
+                    FontId::proportional(11.0),
+                    pal.muted,
+                );
+                painter.text(
+                    egui::pos2(header_rect.max.x - 6.0, header_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    "Date Modified",
+                    FontId::proportional(11.0),
+                    pal.muted,
+                );
+
+                let is_drives_view = current_before.trim().is_empty();
+                egui::ScrollArea::vertical()
+                    .id_source("browse_list_scroll")
+                    .max_height(225.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if !error_snapshot.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(&error_snapshot)
+                                    .color(if pal.dark { Color32::from_rgb(0xe0, 0x77, 0x66) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) })
+                                    .size(11.5),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        if folders_snapshot.is_empty() && files_snapshot.is_empty() {
+                            if error_snapshot.is_empty() {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "No folders or matching files in this folder. Click a quick folder or a drive above, or double-click a folder in the list.",
+                                    )
+                                    .size(11.5)
+                                    .color(pal.muted),
+                                );
+                            }
+                        }
+                        for folder in &folders_snapshot {
+                            let key = folder.to_string_lossy().to_string();
+                            let is_selected = key == selected_folder_snapshot;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(list_w, 26.0), Sense::click());
+                            let painter = ui.painter().clone();
+                            if is_selected {
+                                painter.rect_filled(rect, 0.0, pal.selected_bg);
+                            } else if resp.hovered() {
+                                painter.rect_filled(
+                                    rect,
+                                    0.0,
+                                    pal.title_button_hover,
+                                );
+                            }
+                            draw_folder_icon(
+                                &painter,
+                                egui::pos2(rect.min.x + 16.0, rect.center().y),
+                            );
+                            let name = folder
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| folder.to_string_lossy().to_string());
+                            paint_text(
+                                &painter,
+                                egui::pos2(rect.min.x + 34.0, rect.center().y),
+                                &name,
+                                11.5,
+                                pal.text,
+                            );
+                            painter.text(
+                                egui::pos2(rect.max.x - 6.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                if is_drives_view { "<Drive>" } else { "<Folder>" },
+                                FontId::proportional(10.5),
+                                pal.muted,
+                            );
+                            if resp.double_clicked() {
+                                double_folder = Some(key);
+                            } else if resp.clicked() {
+                                select_folder = Some(key);
+                            }
+                        }
+                        for file in &files_snapshot {
+                            let key = file.path.to_string_lossy().to_string();
+                            let is_selected = selected_snapshot.contains(&key);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(list_w, 26.0), Sense::click());
+                            let painter = ui.painter().clone();
+                            if is_selected {
+                                painter.rect_filled(rect, 0.0, pal.selected_bg);
+                            } else if resp.hovered() {
+                                painter.rect_filled(
+                                    rect,
+                                    0.0,
+                                    pal.title_button_hover,
+                                );
+                            }
+                            let check_rect = Rect::from_min_size(
+                                egui::pos2(rect.min.x + 3.0, rect.center().y - 7.0),
+                                Vec2::new(14.0, 14.0),
+                            );
+                            painter.rect_filled(
+                                check_rect,
+                                2.0,
+                                if is_selected {
+                                    pal.green
+                                } else {
+                                    if pal.dark { Color32::from_rgb(0x1c, 0x1c, 0x1c) } else { Color32::from_rgb(0xff, 0xff, 0xff) }
+                                },
+                            );
+                            painter.rect_stroke(check_rect, 2.0, Stroke::new(1.0, pal.muted));
+                            if is_selected {
+                                let cy = check_rect.center().y;
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(check_rect.min.x + 2.5, cy + 0.5),
+                                        egui::pos2(check_rect.center().x, cy + 3.0),
+                                    ],
+                                    Stroke::new(1.4, Color32::WHITE),
+                                );
+                                painter.line_segment(
+                                    [
+                                        egui::pos2(check_rect.center().x, cy + 3.0),
+                                        egui::pos2(check_rect.max.x - 2.5, cy - 4.0),
+                                    ],
+                                    Stroke::new(1.4, Color32::WHITE),
+                                );
+                            }
+                            draw_file_icon(
+                                &painter,
+                                egui::pos2(rect.min.x + 30.0, rect.center().y),
+                                &file.path,
+                                &pal,
+                            );
+                            paint_text(
+                                &painter,
+                                egui::pos2(rect.min.x + 44.0, rect.center().y),
+                                &file.name,
+                                11.5,
+                                pal.text,
+                            );
+                            let meta = if file.modified.is_empty() {
+                                fmt_size(file.size)
+                            } else {
+                                format!("{}   {}", fmt_size(file.size), file.modified)
+                            };
+                            painter.text(
+                                egui::pos2(rect.max.x - 6.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                &meta,
+                                FontId::proportional(10.5),
+                                pal.muted,
+                            );
+                            if resp.double_clicked() {
+                                double_file = Some(key);
+                            } else if resp.clicked() {
+                                toggle_file = Some(key);
+                            }
+                        }
+                    });
+
+                let where_label = if is_drives_view {
+                    "This PC (choose a drive)".to_string()
+                } else {
+                    current_before.clone()
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} folder(s) and {} file(s) in {}",
+                        folders_snapshot.len(),
+                        files_snapshot.len(),
+                        where_label
+                    ))
+                    .size(11.0)
+                    .color(pal.muted),
+                );
+
+                ui.add_space(4.0);
+                // filter + kind
+                ui.horizontal(|ui| {
+                    ui.label("Filter in this folder:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.browse_filter)
+                            .desired_width(240.0)
+                            .hint_text("Type part of a name (optional)"),
+                    );
+                    if resp.changed() {
+                        filter_changed = true;
+                    }
+                    egui::ComboBox::from_id_source("browse_kind")
+                        .selected_text(SEARCH_KINDS[self.browse_kind])
+                        .width(185.0)
+                        .show_ui(ui, |ui| {
+                            for (i, label) in SEARCH_KINDS.iter().enumerate() {
+                                ui.selectable_value(&mut self.browse_kind, i, *label);
+                            }
+                        });
+                });
+
+                if mode == 0 {
+                    ui.horizontal(|ui| {
+                        ui.label("Add as:");
+                        let cur = self.browse_format.clone();
+                        egui::ComboBox::from_id_source("browse_fmt")
+                            .selected_text(cur)
+                            .width(250.0)
+                            .show_ui(ui, |ui| {
+                                for fmt in FORMATS {
+                                    ui.selectable_value(&mut self.browse_format, fmt.to_string(), fmt);
+                                }
+                            });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} selected",
+                                selected_snapshot.len()
+                            ))
+                            .size(11.5)
+                            .color(pal.text),
+                        );
+                    });
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let btn = egui::Button::new(
+                        egui::RichText::new(&primary_label)
+                            .size(12.0)
+                            .color(if can_confirm { pal.text } else { pal.muted }),
+                    )
+                    .fill(if can_confirm {
+                        pal.green
+                    } else {
+                        pal.button_bg
+                    })
+                    .stroke(Stroke::new(1.0, pal.border));
+                    if ui.add_enabled(can_confirm, btn).clicked() {
+                        confirm_click = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel_click = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "How to use: double-click a folder to open it. Click a file to tick it, or double-click a file to use it straight away. Use Back / Forward / Up one level to move around.",
+                    )
+                    .size(10.5)
+                    .color(pal.muted),
+                );
+            });
+
+        self.browse_open = open && !cancel_click;
+        if back_click {
+            self.browse_back_click();
+        } else if fwd_click {
+            self.browse_forward_click();
+        } else if up_click {
+            self.browse_up_click();
+        } else if let Some(target) = nav_target {
+            self.browse_go(target);
+        } else if let Some(folder) = double_folder {
+            self.browse_go(folder);
+        }
+        if address_go {
+            let typed = self.browse_current.trim().to_string();
+            let typed_path = PathBuf::from(&typed);
+            if typed_path.is_file() {
+                self.browse_accept_file(typed);
+            } else if typed.is_empty() || typed_path.is_dir() {
+                if typed != current_before {
+                    self.browse_back.push(current_before.clone());
+                    self.browse_forward.clear();
+                    self.browse_set_current(typed);
+                } else {
+                    self.refresh_browse_listing();
+                }
+            } else {
+                self.browse_error = format!("That folder does not exist: {}", typed);
+            }
+        }
+        if filter_changed || self.browse_kind != kind_before {
+            self.refresh_browse_listing();
+        }
+        if let Some(folder) = select_folder {
+            self.browse_selected_folder = folder;
+        }
+        if let Some(key) = toggle_file {
+            if self.browse_selected.contains(&key) {
+                self.browse_selected.remove(&key);
+            } else {
+                self.browse_selected.insert(key);
+            }
+        }
+        if let Some(path) = double_file {
+            self.browse_accept_file(path);
+        }
+        if confirm_click {
+            self.browse_confirm();
+        }
+    }
+
+    fn show_settings_dialog(&mut self, ctx: &egui::Context) {
+        let pal = active_palette(ctx);
+        let Some(_idx) = self.settings_job else { return };
+        let mut open = true;
+        let mut ok_clicked = false;
+        egui::Window::new("Export Settings")
+            .open(&mut open)
+            .fixed_size(Vec2::new(470.0, 0.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Preset name:");
+                    ui.add(egui::TextEdit::singleline(&mut self.set_preset).desired_width(260.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Format:");
+                    let cur = self.set_format.clone();
+                    egui::ComboBox::from_id_source("set_fmt")
+                        .selected_text(cur)
+                        .width(265.0)
+                        .show_ui(ui, |ui| {
+                            for f in FORMATS {
+                                ui.selectable_value(&mut self.set_format, f.to_string(), f);
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Output file:");
+                    ui.add(egui::TextEdit::singleline(&mut self.set_output).desired_width(330.0));
+                });
+                {
+                    let mapped_out = self.map_output_path(&self.set_output.clone());
+                    if mapped_out != self.set_output {
+                        ui.label(
+                            egui::RichText::new(format!("Path Mapping will save to: {}", mapped_out))
+                                .size(11.0)
+                                .color(pal.link),
+                        );
+                    }
+                }
+                if self.set_format.to_lowercase().contains("atmos") {
+                    ui.label(
+                        egui::RichText::new("Dolby Atmos: MP4 carries E-AC-3 JOC; MKV and UHD Blu-ray carry TrueHD with Atmos objects.")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                }
+                if let Some(note) = disc_limit_note(&self.set_format.clone()) {
+                    ui.label(egui::RichText::new(note).size(11.0).color(pal.muted));
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Video").strong());
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.set_video, "Export Video");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Quality:");
+                    let cur = self.set_quality.clone();
+                    egui::ComboBox::from_id_source("set_quality")
+                        .selected_text(cur)
+                        .width(295.0)
+                        .show_ui(ui, |ui| {
+                            for q in QUALITY_MODES {
+                                ui.selectable_value(&mut self.set_quality, q.to_string(), q);
+                            }
+                        });
+                });
+                if is_stream_copy_quality(&self.set_quality.clone()) {
+                    ui.label(
+                        egui::RichText::new("Stream copy: the picture and sound are kept exactly as they are — only the container (file type) changes, so this is fast and loses nothing. Frame size and bitrate above are ignored.")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Frame size:");
+                    let cur_size = format!("{}x{}", self.set_width, self.set_height);
+                    egui::ComboBox::from_id_source("set_size")
+                        .selected_text(cur_size)
+                        .width(185.0)
+                        .show_ui(ui, |ui| {
+                            for (label, w, h) in [
+                                ("3840x2160 (4K)", 3840u32, 2160u32),
+                                ("1920x1080 (1080p)", 1920, 1080),
+                                ("1280x720 (720p)", 1280, 720),
+                                ("720x576 (DVD PAL)", 720, 576),
+                                ("720x480 (DVD NTSC)", 720, 480),
+                                ("854x480 (SD)", 854, 480),
+                                ("640x360", 640, 360),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    // Bigger picture needs more bits: in
+                                    // target-bitrate mode, scale the
+                                    // bitrate by the pixel ratio so a 4K
+                                    // (3840x2160) export is genuinely
+                                    // about 4x the size of 1080p instead
+                                    // of coming out the same size.
+                                    let old_px = (self.set_width.max(1) as f64)
+                                        * (self.set_height.max(1) as f64);
+                                    let new_px = (w as f64) * (h as f64);
+                                    if self.set_quality.to_lowercase().contains("target bitrate")
+                                        && old_px > 0.0
+                                    {
+                                        let mut scaled = (self.set_bitrate as f64
+                                            * new_px / old_px)
+                                            .round();
+                                        let cap = disc_bitrate_cap(&self.set_format);
+                                        if cap > 0 {
+                                            scaled = scaled.min(cap as f64);
+                                        }
+                                        self.set_bitrate =
+                                            scaled.clamp(100.0, 120000.0) as u32;
+                                    }
+                                    self.set_width = w;
+                                    self.set_height = h;
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Width:");
+                    ui.add(egui::DragValue::new(&mut self.set_width).clamp_range(16..=7680));
+                    ui.label("Height:");
+                    ui.add(egui::DragValue::new(&mut self.set_height).clamp_range(16..=4320));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Frame rate:");
+                    let cur = self.set_fps.clone();
+                    egui::ComboBox::from_id_source("set_fps")
+                        .selected_text(cur)
+                        .width(185.0)
+                        .show_ui(ui, |ui| {
+                            for f in ["23.976 fps", "24 fps", "25 fps", "29.97 fps", "30 fps", "50 fps", "60 fps", "var. fps"] {
+                                ui.selectable_value(&mut self.set_fps, f.to_string(), f);
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Target bitrate (kbps):");
+                    ui.add(egui::Slider::new(&mut self.set_bitrate, 100..=120000));
+                });
+                {
+                    // Expected output size for the settings above, so
+                    // the result of e.g. choosing 4K is visible before
+                    // encoding (a 4K target-bitrate job is about 4x
+                    // the 1080p size, not the same size).
+                    let est_job = Job {
+                        source: self.set_output.clone(),
+                        format: self.set_format.clone(),
+                        preset: self.set_preset.clone(),
+                        output: String::new(),
+                        status: "Ready".into(),
+                        width: self.set_width,
+                        height: self.set_height,
+                        fps: self.set_fps.clone(),
+                        bitrate_kbps: self.set_bitrate,
+                        export_video: self.set_video,
+                        export_audio: self.set_audio,
+                        quality: self.set_quality.clone(),
+                        audio_codec: self.set_audio_codec.clone(),
+                        audio_channels: self.set_audio_channels.clone(),
+                        audio_bitrate_kbps: self.set_audio_bitrate,
+                        audio_sample_rate: self.set_audio_rate,
+                        split_mode: self.set_split_mode.clone(),
+                        split_disc: self.set_split_disc.clone(),
+                        split_parts: self.set_split_parts,
+                        split_seconds: 0.0,
+                        authoring_export: self.set_authoring.clone(),
+                    };
+                    let (info, src_size) = match self
+                        .settings_job
+                        .and_then(|i| self.jobs.get(i))
+                    {
+                        Some(j) => {
+                            let p = Path::new(&j.source);
+                            (
+                                // ffprobe first (reads MTS/TS too), MP4 boxes as fallback.
+                                probe_media(p, self.ffprobe_path.as_deref()),
+                                std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                            )
+                        }
+                        None => (MediaInfo::default(), 0),
+                    };
+                    let est_text = if info.duration_secs > 0.0 {
+                        format!(
+                            "Estimated output: ~{} for this {} film",
+                            fmt_bytes(estimated_output_bytes(&est_job, &info, src_size)),
+                            fmt_time(info.duration_secs)
+                        )
+                    } else {
+                        format!(
+                            "Estimated output: ~{} per minute",
+                            fmt_bytes(estimated_output_bytes(
+                                &est_job,
+                                &MediaInfo::default(),
+                                0
+                            ))
+                        )
+                    };
+                    ui.label(
+                        egui::RichText::new(est_text)
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Use DVD limits").clicked() {
+                        self.set_format = "MPEG-2 DVD".into();
+                        self.set_width = 720;
+                        self.set_height = 576;
+                        self.set_bitrate = 7000;
+                        self.set_fps = "25 fps".into();
+                        self.set_quality = "Target Bitrate (2-Pass)".into();
+                        self.set_audio_codec = "AC-3 (Dolby Digital)".into();
+                        self.set_audio_channels = "5.1 Surround".into();
+                        self.set_audio_bitrate = 448;
+                        self.set_audio_rate = 48000;
+                        self.set_split_disc = "DVD-9 (8.5 GB)".into();
+                        self.set_video = true;
+                        self.set_audio = true;
+                    }
+                    if ui.button("Use Blu-ray limits").clicked() {
+                        self.set_format = "Blu-ray".into();
+                        self.set_width = 1920;
+                        self.set_height = 1080;
+                        self.set_bitrate = 25000;
+                        self.set_fps = "23.976 fps".into();
+                        self.set_quality = "Target Bitrate (2-Pass)".into();
+                        self.set_audio_codec = "LPCM Lossless (Blu-ray)".into();
+                        self.set_audio_channels = "5.1 Surround".into();
+                        self.set_audio_bitrate = 0;
+                        self.set_audio_rate = 48000;
+                        self.set_split_disc = "BD-50 (50 GB)".into();
+                        self.set_video = true;
+                        self.set_audio = true;
+                    }
+                    if ui.button("Use UHD Blu-ray limits").clicked() {
+                        self.set_format = "Blu-ray UHD 4K".into();
+                        self.set_width = 3840;
+                        self.set_height = 2160;
+                        self.set_bitrate = 60000;
+                        self.set_fps = "23.976 fps".into();
+                        self.set_quality = "Target Bitrate (2-Pass)".into();
+                        self.set_audio_codec = "TrueHD Lossless (copy from source)".into();
+                        self.set_audio_channels = "5.1 Surround".into();
+                        self.set_audio_bitrate = 0;
+                        self.set_audio_rate = 48000;
+                        self.set_split_disc = "UHD BD-100 (100 GB)".into();
+                        self.set_video = true;
+                        self.set_audio = true;
+                    }
+                    if ui.button("Use MTS (AVCHD) limits").clicked() {
+                        self.set_format = "MTS (AVCHD)".into();
+                        self.set_width = 1920;
+                        self.set_height = 1080;
+                        self.set_bitrate = 24000;
+                        self.set_fps = "50 fps".into();
+                        self.set_quality = "Target Bitrate (1-Pass)".into();
+                        self.set_audio_codec = "AC-3 (Dolby Digital)".into();
+                        self.set_audio_channels = "5.1 Surround".into();
+                        self.set_audio_bitrate = 384;
+                        self.set_audio_rate = 48000;
+                        self.set_video = true;
+                        self.set_audio = true;
+                    }
+                });
+                // ---- Disc splitting & authoring (Encore / DiscCraft) ----
+                ui.separator();
+                ui.label(egui::RichText::new("Disc splitting & authoring").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Split:");
+                    let cur = self.set_split_mode.clone();
+                    egui::ComboBox::from_id_source("set_split")
+                        .selected_text(cur)
+                        .width(255.0)
+                        .show_ui(ui, |ui| {
+                            for m in SPLIT_MODES {
+                                ui.selectable_value(&mut self.set_split_mode, m.to_string(), m);
+                            }
+                        });
+                });
+                if self.set_split_mode.contains("fit disc") {
+                    ui.horizontal(|ui| {
+                        ui.label("One part per disc:");
+                        let cur = self.set_split_disc.clone();
+                        egui::ComboBox::from_id_source("set_disc")
+                            .selected_text(cur)
+                            .width(230.0)
+                            .show_ui(ui, |ui| {
+                                for d in DISC_TARGETS {
+                                    ui.selectable_value(&mut self.set_split_disc, d.to_string(), d);
+                                }
+                            });
+                    });
+                }
+                if self.set_split_mode.contains("equal parts") {
+                    ui.horizontal(|ui| {
+                        ui.label("Number of parts:");
+                        ui.add(egui::DragValue::new(&mut self.set_split_parts).clamp_range(2..=20));
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Authoring export:");
+                    let cur = self.set_authoring.clone();
+                    egui::ComboBox::from_id_source("set_authoring")
+                        .selected_text(cur)
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            for a in AUTHORING_CHOICES {
+                                ui.selectable_value(&mut self.set_authoring, a.to_string(), a);
+                            }
+                        });
+                });
+                {
+                    let mut fit_clicked = false;
+                    ui.horizontal(|ui| {
+                        if ui.button("For Adobe Encore").clicked() {
+                            self.set_authoring = "Adobe Encore".into();
+                        }
+                        if ui.button("For DiscCraft").clicked() {
+                            self.set_authoring = "DiscCraft".into();
+                        }
+                        if ui.button("Fit video bitrate to disc").clicked() {
+                            fit_clicked = true;
+                        }
+                    });
+                    // Snapshot of the settings as a Job, for the fit
+                    // calculation and the status line below.
+                    let snap = Job {
+                        source: self
+                            .settings_job
+                            .and_then(|i| self.jobs.get(i))
+                            .map(|j| j.source.clone())
+                            .unwrap_or_default(),
+                        format: self.set_format.clone(),
+                        preset: self.set_preset.clone(),
+                        output: self.set_output.clone(),
+                        status: "Ready".into(),
+                        width: self.set_width,
+                        height: self.set_height,
+                        fps: self.set_fps.clone(),
+                        bitrate_kbps: self.set_bitrate,
+                        export_video: self.set_video,
+                        export_audio: self.set_audio,
+                        quality: self.set_quality.clone(),
+                        audio_codec: self.set_audio_codec.clone(),
+                        audio_channels: self.set_audio_channels.clone(),
+                        audio_bitrate_kbps: self.set_audio_bitrate,
+                        audio_sample_rate: self.set_audio_rate,
+                        split_mode: self.set_split_mode.clone(),
+                        split_disc: self.set_split_disc.clone(),
+                        split_parts: self.set_split_parts,
+                        split_seconds: 0.0,
+                        authoring_export: self.set_authoring.clone(),
+                    };
+                    let src_path = PathBuf::from(&snap.source);
+                    let info = probe_media(&src_path, self.ffprobe_path.as_deref());
+                    let src_size = std::fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
+                    if fit_clicked {
+                        if info.duration_secs > 0.0 {
+                            let fit = fit_bitrate_kbps(
+                                &snap,
+                                info.duration_secs,
+                                disc_capacity_bytes(&self.set_split_disc.clone()),
+                            );
+                            if fit > 0 {
+                                self.set_bitrate = fit;
+                            }
+                        }
+                    }
+                    if self.set_split_mode != "Single file (no split)"
+                        || self.set_authoring != "None"
+                    {
+                        let parts = split_part_count(&snap, info.duration_secs);
+                        let total = estimated_output_bytes(&snap, &info, src_size);
+                        let auth = if self.set_authoring == "None" {
+                            String::new()
+                        } else {
+                            format!(
+                                " Authoring ({}): {} + {} + notes sheet.",
+                                self.set_authoring,
+                                file_name(&authoring_video_path(&snap.output, &snap.format)),
+                                file_name(&authoring_audio_path(&snap.output, &snap.audio_codec))
+                            )
+                        };
+                        let split_text = if parts > 1 {
+                            format!(
+                                "Split: about {} part(s) of ~{} each{}.",
+                                parts,
+                                fmt_bytes(total / parts as u64),
+                                if self.set_split_mode.contains("fit disc") {
+                                    format!(" (one per {})", self.set_split_disc)
+                                } else {
+                                    String::new()
+                                }
+                            )
+                        } else if self.set_split_mode.contains("fit disc") {
+                            format!(
+                                "Split to fit {}: the whole title fits on one disc at these settings.",
+                                self.set_split_disc
+                            )
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            egui::RichText::new(format!("{}{}", split_text, auth))
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                    }
+                }
+                ui.label(
+                    egui::RichText::new("Authoring export writes separate video and audio files (same base name) plus an _authoring.txt notes sheet, ready to import together into Adobe Encore or DiscCraft. Splitting cuts the encode into numbered parts.")
+                        .size(10.5)
+                        .color(pal.muted),
+                );
+                ui.separator();
+                ui.label(egui::RichText::new("Audio").strong());
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.set_audio, "Export Audio");
+                });
+                // ---- Dolby Atmos quick choices ----
+                ui.label(egui::RichText::new("Dolby Atmos").strong().color(pal.link));
+                ui.horizontal(|ui| {
+                    if ui.button("Atmos streaming (MP4 · 5.1.4 · 768 kbps)").clicked() {
+                        self.set_format = "Atmos MP4 (E-AC-3 JOC)".into();
+                        self.set_audio_codec = "Dolby Atmos (E-AC-3 JOC)".into();
+                        self.set_audio_channels = "Atmos 5.1.4".into();
+                        self.set_audio_bitrate = 768;
+                        self.set_audio_rate = 48000;
+                        self.set_audio = true;
+                        self.set_video = true;
+                    }
+                    if ui.button("Atmos 7.1.4 (MP4)").clicked() {
+                        self.set_format = "Atmos MP4 (E-AC-3 JOC)".into();
+                        self.set_audio_codec = "Dolby Atmos (E-AC-3 JOC)".into();
+                        self.set_audio_channels = "Atmos 7.1.4".into();
+                        self.set_audio_bitrate = 768;
+                        self.set_audio_rate = 48000;
+                        self.set_audio = true;
+                        self.set_video = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Atmos Blu-ray/MKV TrueHD (7.1.4)").clicked() {
+                        self.set_format = "Atmos MKV (TrueHD)".into();
+                        self.set_audio_codec = "Dolby Atmos (TrueHD, copy from source)".into();
+                        self.set_audio_channels = "Atmos 7.1.4".into();
+                        self.set_audio_bitrate = 0;
+                        self.set_audio_rate = 48000;
+                        self.set_audio = true;
+                        self.set_video = true;
+                    }
+                    if ui.button("Atmos Music (MP4)").clicked() {
+                        self.set_format = "Atmos MP4 (E-AC-3 JOC)".into();
+                        self.set_audio_codec = "Dolby Atmos (E-AC-3 JOC)".into();
+                        self.set_audio_channels = "Atmos 5.1.4".into();
+                        self.set_audio_bitrate = 768;
+                        self.set_audio_rate = 48000;
+                        self.set_audio = true;
+                        self.set_video = true;
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Atmos heights ride on the bed in Channels (5.1.2 / 5.1.4 / 7.1.4 / 9.1.6). TrueHD copy needs Atmos already in the source.")
+                        .size(10.5)
+                        .color(pal.muted),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Audio codec:");
+                    let cur = self.set_audio_codec.clone();
+                    egui::ComboBox::from_id_source("set_acodec")
+                        .selected_text(cur)
+                        .width(335.0)
+                        .show_ui(ui, |ui| {
+                            for c in AUDIO_CODECS {
+                                ui.selectable_value(&mut self.set_audio_codec, c.to_string(), c);
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Channels:");
+                    let cur = self.set_audio_channels.clone();
+                    egui::ComboBox::from_id_source("set_ach")
+                        .selected_text(cur)
+                        .width(175.0)
+                        .show_ui(ui, |ui| {
+                            for c in AUDIO_CHANNEL_CHOICES {
+                                ui.selectable_value(&mut self.set_audio_channels, c.to_string(), c);
+                            }
+                        });
+                    ui.label("Sample rate:");
+                    let cur = format!("{} Hz", self.set_audio_rate);
+                    egui::ComboBox::from_id_source("set_arate")
+                        .selected_text(cur)
+                        .width(135.0)
+                        .show_ui(ui, |ui| {
+                            for r in AUDIO_RATES {
+                                let label = format!("{} Hz", r);
+                                ui.selectable_value(&mut self.set_audio_rate, r, label);
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Audio bitrate (kbps):");
+                    if audio_is_lossless(&self.set_audio_codec.clone()) {
+                        ui.label(egui::RichText::new("Lossless — no bitrate needed").size(11.0).color(pal.muted));
+                    } else if is_atmos_joc_codec(&self.set_audio_codec.clone()) {
+                        ui.add(egui::Slider::new(&mut self.set_audio_bitrate, 32..=768));
+                        ui.label(egui::RichText::new("(Atmos streaming max 768)").size(10.5).color(pal.muted));
+                    } else {
+                        ui.add(egui::Slider::new(&mut self.set_audio_bitrate, 32..=1536));
+                    }
+                });
+                if self.set_audio_codec.contains("copy from source") {
+                    ui.label(egui::RichText::new("Keeps the multi-channel sound already in the source file, unchanged.").size(11.0).color(pal.muted));
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Tip: typing a different output name changes where the finished file goes.")
+                        .size(11.0)
+                        .color(pal.muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        ok_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.settings_job = None;
+                    }
+                });
+            });
+        if !open && self.settings_job.is_some() {
+            // closed via the window X
+            self.settings_job = None;
+        }
+        if ok_clicked {
+            self.apply_settings();
+        }
+    }
+
+    fn show_add_folder_dialog(&mut self, ctx: &egui::Context) {
+        let pal = active_palette(ctx);
+        if !self.add_folder_open {
+            return;
+        }
+        let mut open = self.add_folder_open;
+        let mut add_clicked = false;
+        let mut browse_clicked = false;
+        egui::Window::new("Add Watch Folder")
+            .open(&mut open)
+            .fixed_size(Vec2::new(440.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label("Folder to watch (click Browse to open a folder by clicking, or type a path):");
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.wf_path)
+                            .desired_width(300.0)
+                            .hint_text(r"D:\Videos\ToEncode"),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        browse_clicked = true;
+                    }
+                    if resp.changed() && !self.wf_path.trim().is_empty() {
+                        let base = self.wf_path.trim().trim_end_matches(['\\', '/']);
+                        self.wf_output = format!("{}\\Encoded", base);
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Format:");
+                    let cur = self.wf_format.clone();
+                    egui::ComboBox::from_id_source("wf_fmt")
+                        .selected_text(cur)
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for f in FORMATS {
+                                ui.selectable_value(&mut self.wf_format, f.to_string(), f);
+                            }
+                        });
+                    ui.label("Preset:");
+                    ui.add(egui::TextEdit::singleline(&mut self.wf_preset).desired_width(95.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Output folder:");
+                    ui.add(egui::TextEdit::singleline(&mut self.wf_output).desired_width(290.0));
+                });
+                if !self.wf_error.is_empty() {
+                    ui.label(egui::RichText::new(&self.wf_error).color(if pal.dark { Color32::from_rgb(0xe0, 0x77, 0x66) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) }).size(11.5));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Add Folder").clicked() {
+                        add_clicked = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.add_folder_open = false;
+                    }
+                });
+            });
+        self.add_folder_open = open;
+        if browse_clicked {
+            self.open_browse(2);
+        }
+        if add_clicked {
+            let folder = self.wf_path.trim().to_string();
+            if folder.is_empty() {
+                self.wf_error = "Please click Browse to open a folder, or type a folder path first.".into();
+            } else {
+                let folder = self.map_source_path(&folder);
+                let output = if self.wf_output.trim().is_empty() {
+                    format!("{}\\Encoded", folder.trim_end_matches(['\\', '/']))
+                } else {
+                    self.wf_output.trim().to_string()
+                };
+                let output = self.map_output_path(&output);
+                self.watch_folders.push(WatchFolder {
+                    folder,
+                    format: self.wf_format.clone(),
+                    preset: self.wf_preset.clone(),
+                    output_folder: output,
+                });
+                self.selected_watch = Some(self.watch_folders.len() - 1);
+                self.add_folder_open = false;
+            }
+        }
+    }
+
+    fn show_about_dialog(&mut self, ctx: &egui::Context) {
+        let pal = active_palette(ctx);
+        if !self.about_open {
+            return;
+        }
+        let mut open = self.about_open;
+        egui::Window::new("About ChimeraCraft")
+            .open(&mut open)
+            .fixed_size(Vec2::new(420.0, 0.0))
+            .show(ctx, |ui| {
+                // The person's attached picture, shown as the program's logo.
+                if self.logo_texture.is_none() {
+                    if let Some((rgba, w, h)) = logo_pixels() {
+                        let img = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            &rgba,
+                        );
+                        self.logo_texture = Some(ctx.load_texture(
+                            "chimera-craft-logo",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+                if let Some(tex) = &self.logo_texture {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        tex.id(),
+                        Vec2::new(96.0, 96.0),
+                    )));
+                    ui.add_space(4.0);
+                }
+                ui.label("ChimeraCraft — queue, presets and watch folders for converting audio and video.");
+                ui.add_space(6.0);
+                ui.label("How to use:");
+                ui.label("• Click + in the Queue (or drag a file onto the window) to add a source.");
+                ui.label("• Click Browse Files... in the Queue to open a folder the classic way: double-click folders to go into them, click files to tick them, then Add Selected to Queue. Search Files (Ctrl+F) instead searches inside a folder and its subfolders.");
+                ui.label("• Click a preset on the right, then Apply Preset — or double-click it.");
+                ui.label("• Click the green ▶ button to start the queue; Pause/Stop live in Encoding.");
+                ui.label("• Add a Watch Folder and tick Auto-Encode Watch Folders to keep a folder queued.");
+                ui.label("• For discs, open DVD & Blu-ray on the right (or Use DVD / Blu-ray limits in Export Settings) to pick a quality tier. The published DVD/Blu-ray/UHD limits are applied while encoding (combined video+sound ceilings, DVD AC-3 at 448 kbps, allowed picture sizes). For surround sound, pick 5.1 or 7.1 in Export Settings -> Audio, with lossless or high-bitrate codecs.");
+                ui.label("• Splitting & authoring (Export Settings -> Disc splitting & authoring): split an encode to fit one disc per part (DVD-5/DVD-9/BD-25/BD-50/UHD BD-50/66/100) or into equal numbered parts, and/or export for Adobe Encore or DiscCraft as separate matching video and audio files with an _authoring.txt notes sheet to import together.");
+                ui.label("• More formats: H.265, AV1, WebM, ProRes, DNxHR, AVCHD, FLAC, Opus and image sequences are in the Format list and the preset groups.");
+                ui.label("• Dolby Atmos: open the Dolby Atmos preset group, or Export Settings -> Audio -> Dolby Atmos. MP4 uses E-AC-3 JOC (5.1.4/7.1.4 heights, up to 768 kbps); MKV/UHD Blu-ray copies TrueHD Atmos from the source.");
+                ui.label("• Path Mapping (bottom-right): add From -> To folder rules so moved sources are relinked and outputs land in the mapped folder. Tick a rule on or off with its checkbox; the longest matching folder wins.");
+                ui.label("• MTS/M2TS: camera AVCHD files (.mts) and transport streams (.m2ts) are first-class outputs (with AVCHD/Blu-ray limits), and adding an .mts file queues it as an MTS job. Quality “Stream Copy (No Re-encode)” remuxes a file into another container unchanged.");
+                ui.label("• Muxer (File menu or the Muxer toolbar button): mux picture, sound and subtitle tracks from several files into one file tsMuxer-style (with per-track delay and language), with output types MP4/MKV/MTS/M2TS/MPG/MOV and optional splitting by time, size or equal parts plus a chapters file; also split an existing file into numbered parts, join parts back into one file, combine a separate video file and sound file, or demux a file into its picture, sound and subtitle tracks — all by stream copy, nothing re-encoded.");
+                ui.add_space(6.0);
+                if self.ffmpeg_available {
+                    ui.label("ffmpeg was found on this computer, so jobs are converted for real.");
+                } else {
+                    ui.label("ffmpeg was not found on this computer, so this is a preview: the queue, presets and progress work, and finished files are placeholders sized for the chosen settings (a 4K job comes out much bigger than 1080p). Install ffmpeg to convert for real.");
+                }
+            });
+        self.about_open = open;
+    }
+
+    fn show_splitter_dialog(&mut self, ctx: &egui::Context) {
+        let pal = active_palette(ctx);
+        if !self.splitter_open {
+            return;
+        }
+        let mut open = self.splitter_open;
+        let mut start_clicked = false;
+        let mut close_clicked = false;
+        let mut remove_part: Option<usize> = None;
+        let mut add_part_clicked = false;
+        let mut find_parts_clicked = false;
+        let mut use_selected_clicked = false;
+        let mut read_streams_clicked = false;
+        let mut select_all: Option<bool> = None;
+        let mut mux_add_clicked = false;
+        let mut mux_add_queue = false;
+        egui::Window::new("Muxer")
+            .open(&mut open)
+            .fixed_size(Vec2::new(620.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Mux tracks from several files into one (tsMuxer-style), split a file into numbered parts, join parts back into one file, combine a separate video file and sound file, or take a file apart into its picture, sound and subtitle tracks. Everything is stream copy — nothing is re-encoded, so quality is unchanged and it is fast.")
+                        .size(11.5)
+                        .color(pal.muted),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(self.sp_mode == "mux", "Mux").clicked() {
+                        self.sp_mode = "mux".into();
+                    }
+                    if ui.selectable_label(self.sp_mode == "split", "Split").clicked() {
+                        self.sp_mode = "split".into();
+                    }
+                    if ui.selectable_label(self.sp_mode == "join", "Join").clicked() {
+                        self.sp_mode = "join".into();
+                    }
+                    if ui.selectable_label(self.sp_mode == "combine", "Combine").clicked() {
+                        self.sp_mode = "combine".into();
+                    }
+                    if ui.selectable_label(self.sp_mode == "demux", "Demux").clicked() {
+                        self.sp_mode = "demux".into();
+                    }
+                });
+                ui.separator();
+
+                if self.sp_mode == "mux" {
+                    ui.label(egui::RichText::new("Input files (picture, sound, subtitles)").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_mux_input)
+                                .desired_width(360.0)
+                                .hint_text(r"D:\Videos\Film.m2ts"),
+                        );
+                        if ui.button("Add file").clicked() {
+                            mux_add_clicked = true;
+                        }
+                        if ui.button("Add from queue").clicked() {
+                            mux_add_queue = true;
+                        }
+                    });
+                    if self.sp_mux_inputs.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No files yet: add a picture, sound or subtitle file, then tick the tracks you want in the output.")
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                    }
+                    let mut remove_mux: Option<usize> = None;
+                    let mut probe_mux: Option<usize> = None;
+                    for (i, input) in self.sp_mux_inputs.iter_mut().enumerate() {
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(file_name(&input.path)).strong());
+                            let mut meta: Vec<String> = Vec::new();
+                            if input.duration_secs > 0.0 {
+                                meta.push(fmt_clock(input.duration_secs));
+                            }
+                            if input.size_bytes > 0 {
+                                meta.push(fmt_bytes(input.size_bytes));
+                            }
+                            if !meta.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(meta.join(" · "))
+                                        .size(10.5)
+                                        .color(pal.muted),
+                                );
+                            }
+                            if ui.small_button("Read tracks").clicked() {
+                                probe_mux = Some(i);
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                remove_mux = Some(i);
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(&input.path)
+                                .size(10.0)
+                                .color(pal.muted),
+                        );
+                        if !input.error.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&input.error)
+                                    .size(10.5)
+                                    .color(pal.link),
+                            );
+                        }
+                        for st in input.streams.iter_mut() {
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut st.selected, "");
+                                let color = if st.selected { pal.text } else { pal.muted };
+                                ui.label(
+                                    egui::RichText::new(media_stream_label(st))
+                                        .size(11.0)
+                                        .color(color),
+                                );
+                                ui.label(egui::RichText::new("delay").size(10.0).color(pal.muted));
+                                ui.add(
+                                    egui::DragValue::new(&mut st.delay_ms)
+                                        .clamp_range(-60000..=60000)
+                                        .speed(10.0)
+                                        .suffix(" ms"),
+                                );
+                                ui.label(egui::RichText::new("lang").size(10.0).color(pal.muted));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut st.language)
+                                        .desired_width(44.0),
+                                );
+                            });
+                        }
+                    }
+                    if let Some(i) = probe_mux {
+                        self.probe_mux_input(i);
+                    }
+                    if let Some(i) = remove_mux {
+                        self.sp_mux_inputs.remove(i);
+                    }
+                    if mux_add_clicked {
+                        let path = self.sp_mux_input.clone();
+                        self.add_mux_input(path);
+                    }
+                    if mux_add_queue {
+                        self.add_mux_from_queue();
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Output").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_output)
+                                .desired_width(420.0)
+                                .hint_text(r"D:\Videos\Film_muxed.m2ts"),
+                        );
+                        container_combo(ui, &mut self.sp_output, "mux_container");
+                    });
+                    ui.label(egui::RichText::new("Split & cut").strong());
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.sp_mux_split, "none".to_string(), "No split");
+                        ui.radio_value(&mut self.sp_mux_split, "time".to_string(), "Every");
+                        ui.add(egui::DragValue::new(&mut self.sp_minutes).clamp_range(0..=1440).speed(1.0));
+                        ui.label("min");
+                        ui.add(egui::DragValue::new(&mut self.sp_seconds).clamp_range(0..=59).speed(1.0));
+                        ui.label("sec");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.sp_mux_split, "size".to_string(), "No bigger than");
+                        ui.add(egui::DragValue::new(&mut self.sp_size_mb).clamp_range(1..=104856).speed(1.0));
+                        ui.label("MB per part");
+                        ui.radio_value(&mut self.sp_mux_split, "parts".to_string(), "Into");
+                        ui.add(egui::DragValue::new(&mut self.sp_parts).clamp_range(2..=100).speed(1.0));
+                        ui.label("parts");
+                    });
+                    ui.label(egui::RichText::new("Chapters file (optional):").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sp_chapters)
+                            .desired_width(420.0)
+                            .hint_text(r"D:\Videos\chapters.txt"),
+                    );
+                    ui.label(
+                        egui::RichText::new("Chapters: lines like CHAPTER01=00:00:00.000 and CHAPTER01NAME=Intro, or an ffmetadata file. Tracks are copied in list order; a delay shifts a track (a negative delay shifts the others instead). PGS subtitles need MKV or M2TS, not MP4.")
+                            .size(10.5)
+                            .color(pal.muted),
+                    );
+                    let files = self.sp_mux_inputs.len();
+                    let ticked: usize = self
+                        .sp_mux_inputs
+                        .iter()
+                        .map(|i| i.streams.iter().filter(|s| s.selected).count())
+                        .sum();
+                    let longest = self
+                        .sp_mux_inputs
+                        .iter()
+                        .map(|i| i.duration_secs)
+                        .fold(0.0f32, f32::max);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} file(s) · {} track(s) ticked · about {} long",
+                            files,
+                            ticked,
+                            if longest > 0.0 {
+                                fmt_clock(longest)
+                            } else {
+                                "unknown length".to_string()
+                            }
+                        ))
+                        .size(10.5)
+                        .color(pal.muted),
+                    );
+                }
+
+                if self.sp_mode == "split" {
+                    ui.label(egui::RichText::new("File to split:").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_source)
+                                .desired_width(380.0)
+                                .hint_text(r"D:\Videos\Holiday.mts"),
+                        );
+                        if ui.button("Use selected queue file").clicked() {
+                            use_selected_clicked = true;
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new("Split it:").strong());
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.sp_split_by, "time".to_string(), "Every");
+                        ui.add(egui::DragValue::new(&mut self.sp_minutes).clamp_range(0..=1440).speed(1.0));
+                        ui.label("min");
+                        ui.add(egui::DragValue::new(&mut self.sp_seconds).clamp_range(0..=59).speed(1.0));
+                        ui.label("sec per part");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.sp_split_by, "parts".to_string(), "Into");
+                        ui.add(egui::DragValue::new(&mut self.sp_parts).clamp_range(2..=100).speed(1.0));
+                        ui.label("equal parts");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.sp_split_by, "size".to_string(), "No bigger than");
+                        ui.add(egui::DragValue::new(&mut self.sp_size_mb).clamp_range(1..=104856).speed(1.0));
+                        ui.label("MB per part");
+                    });
+                    ui.label(egui::RichText::new("Output file (base name):").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sp_output)
+                            .desired_width(380.0)
+                            .hint_text(r"D:\Videos\Holiday.mts"),
+                    );
+                    ui.label(
+                        egui::RichText::new("Parts are written next to it, numbered _000, _001, … and keep the same file type — an .mts stays .mts. Join them back together with “Join parts”.")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                } else if self.sp_mode == "join" {
+                    ui.label(egui::RichText::new("Parts to join, in order:").strong());
+                    if self.sp_join_files.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No parts yet — type a part below and click Add part, or click “Find numbered parts”.")
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                    }
+                    let files_snapshot = self.sp_join_files.clone();
+                    for (i, f) in files_snapshot.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}. {}", i + 1, f));
+                            if ui.button("x").clicked() {
+                                remove_part = Some(i);
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_join_input)
+                                .desired_width(340.0)
+                                .hint_text(r"D:\Videos\Holiday_000.mts"),
+                        );
+                        if ui.button("Add part").clicked() {
+                            add_part_clicked = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Find numbered parts").clicked() {
+                            find_parts_clicked = true;
+                        }
+                        if ui.button("Use selected queue file").clicked() {
+                            use_selected_clicked = true;
+                        }
+                        if ui.button("Clear list").clicked() {
+                            self.sp_join_files.clear();
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("“Find numbered parts” looks in the same folder for files like Holiday_000.mts, Holiday_001.mts, … and lists them in order.")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                    ui.label(egui::RichText::new("Joined output file:").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_output)
+                                .desired_width(340.0)
+                                .hint_text(r"D:\Videos\Holiday_joined.mts"),
+                        );
+                        container_combo(ui, &mut self.sp_output, "join_container");
+                    });
+                } else if self.sp_mode == "combine" {
+                    ui.label(egui::RichText::new("Picture (video) file:").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_source)
+                                .desired_width(380.0)
+                                .hint_text(r"D:\Videos\Film_video.m2ts"),
+                        );
+                        if ui.button("Use selected queue file").clicked() {
+                            use_selected_clicked = true;
+                        }
+                    });
+                    ui.label(egui::RichText::new("Sound (audio) file:").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sp_audio)
+                            .desired_width(380.0)
+                            .hint_text(r"D:\Videos\Film_video_audio.ac3"),
+                    );
+                    ui.label(egui::RichText::new("Subtitle file (optional):").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sp_subtitle)
+                            .desired_width(380.0)
+                            .hint_text(r"D:\Videos\Film_subtitle.sup"),
+                    );
+                    ui.label(
+                        egui::RichText::new("This puts a separate video file and sound file (and, if you add one, a subtitle file) into one file — the tsMuxer-style combine: for example matching _video, _audio and .sup tracks muxed back into one .mts/.mp4/.mkv.")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                    ui.label(egui::RichText::new("Combined output file:").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_output)
+                                .desired_width(340.0)
+                                .hint_text(r"D:\Videos\Film_combined.mkv"),
+                        );
+                        container_combo(ui, &mut self.sp_output, "combine_container");
+                    });
+                    ui.label(
+                        egui::RichText::new("Tip: to change just the file type of one file (e.g. a camera .mts to .mkv) without re-encoding, queue it, open Export Settings, and choose MKV (Matroska) or MP4 with Quality = Stream Copy (No Re-encode).")
+                            .size(11.0)
+                            .color(pal.muted),
+                    );
+                } else if self.sp_mode == "demux" {
+                    ui.label(egui::RichText::new("File to take apart (demux):").strong());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_source)
+                                .desired_width(380.0)
+                                .hint_text(r"D:\Videos\Holiday.mts"),
+                        );
+                        if ui.button("Use selected queue file").clicked() {
+                            use_selected_clicked = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Read streams").clicked() {
+                            read_streams_clicked = true;
+                        }
+                        if !self.sp_streams.is_empty() {
+                            if ui.button("Select all").clicked() {
+                                select_all = Some(true);
+                            }
+                            if ui.button("Select none").clicked() {
+                                select_all = Some(false);
+                            }
+                        }
+                    });
+                    if !self.sp_streams.is_empty() {
+                        if self.sp_streams_source != self.sp_source.trim() {
+                            ui.label(
+                                egui::RichText::new("The list below is for another file — click Read streams again.")
+                                    .size(11.0)
+                                    .color(pal.link),
+                            );
+                        }
+                        let names = demux_output_paths(
+                            &self.sp_source,
+                            &self.sp_demux_dir,
+                            &self.sp_streams,
+                        );
+                        for i in 0..self.sp_streams.len() {
+                            let label = media_stream_label(&self.sp_streams[i]);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.sp_streams[i].selected, label);
+                                if let Some(name) = names.get(i).filter(|n| !n.is_empty()) {
+                                    ui.label(
+                                        egui::RichText::new(file_name(name))
+                                            .size(10.5)
+                                            .color(pal.muted),
+                                    );
+                                }
+                            });
+                        }
+                        ui.label(egui::RichText::new("Folder for the extracted files:").strong());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sp_demux_dir)
+                                .desired_width(380.0)
+                                .hint_text(r"D:\Videos"),
+                        );
+                        ui.label(
+                            egui::RichText::new("Each ticked track becomes its own file, named after the source: picture as .h264/.h265/.m2v, each sound track as .ac3/.aac/..., subtitles as .sup/.srt. Nothing is re-encoded.")
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Click Read streams to list the picture, sound and subtitle tracks inside the file. Demuxing copies each track out unchanged (it needs ffmpeg).")
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                    }
+                }
+
+                ui.separator();
+                if self.sp_running || self.sp_progress > 0.0 {
+                    ui.add(egui::ProgressBar::new(self.sp_progress).desired_width(540.0));
+                }
+                if !self.sp_status.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&self.sp_status)
+                            .size(11.5)
+                            .color(pal.text),
+                    );
+                }
+                if self.ffmpeg_available {
+                    ui.label(
+                        egui::RichText::new("ffmpeg was found on this computer, so splitting, muxing and demuxing work for MP4, MKV, MTS, M2TS, MPG and more.")
+                            .size(10.5)
+                            .color(pal.muted),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("ffmpeg was not found: MTS/M2TS files can still be split and joined here, but combining and taking files apart need ffmpeg.")
+                            .size(10.5)
+                            .color(pal.muted),
+                    );
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let start_label = match self.sp_mode.as_str() {
+                        "mux" => "Mux (start)",
+                        "join" => "Join parts into one file",
+                        "combine" => "Combine into one file",
+                        "demux" => "Extract streams",
+                        _ => "Split file",
+                    };
+                    let btn = egui::Button::new(start_label).fill(pal.button_bg).stroke(Stroke::new(1.0, pal.border));
+                    if ui.add_enabled(!self.sp_running, btn).clicked() {
+                        start_clicked = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        self.splitter_open = open && !close_clicked;
+        if let Some(sel) = select_all {
+            for s in &mut self.sp_streams {
+                s.selected = sel;
+            }
+        }
+        if read_streams_clicked {
+            let src = self.sp_source.trim().to_string();
+            let probe = self.ffprobe_path.clone().unwrap_or_default();
+            let ff = self.ffmpeg_path.clone().unwrap_or_default();
+            match probe_streams(&src, &probe, &ff) {
+                Ok(streams) => {
+                    let n = streams.len();
+                    self.sp_streams = streams;
+                    self.sp_streams_source = src.clone();
+                    if self.sp_demux_dir.trim().is_empty() {
+                        self.sp_demux_dir = Path::new(&src)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                    }
+                    self.sp_status = format!("Found {} track(s) in {}.", n, file_name(&src));
+                }
+                Err(e) => {
+                    self.sp_status = e;
+                    self.sp_streams.clear();
+                    self.sp_streams_source.clear();
+                }
+            }
+        }
+        if let Some(i) = remove_part {
+            if i < self.sp_join_files.len() {
+                self.sp_join_files.remove(i);
+            }
+        }
+        if add_part_clicked {
+            let p = self.sp_join_input.trim().to_string();
+            if !p.is_empty() && !self.sp_join_files.iter().any(|f| f == &p) {
+                if self.sp_join_files.is_empty() && self.sp_output.trim().is_empty() {
+                    self.sp_output = joined_output_path(&p);
+                }
+                self.sp_join_files.push(p);
+                self.sp_join_input.clear();
+            }
+        }
+        if find_parts_clicked {
+            let target = if !self.sp_join_input.trim().is_empty() {
+                self.sp_join_input.trim().to_string()
+            } else {
+                self.sp_join_files.first().cloned().unwrap_or_default()
+            };
+            if target.is_empty() {
+                self.sp_status = "Type a part file name first (for example Holiday_000.mts), then click Find numbered parts.".into();
+            } else {
+                let parts = find_numbered_parts(&target);
+                if parts.len() >= 2 {
+                    if self.sp_output.trim().is_empty() {
+                        self.sp_output = joined_output_path(&parts[0]);
+                    }
+                    self.sp_join_files = parts;
+                    self.sp_status = format!(
+                        "Found {} numbered part(s) in order.",
+                        self.sp_join_files.len()
+                    );
+                } else {
+                    self.sp_status = format!(
+                        "No numbered parts found like {} (looking for names like Holiday_000.mts in the same folder).",
+                        file_name(&target)
+                    );
+                }
+            }
+        }
+        if use_selected_clicked {
+            self.splitter_use_selected();
+        }
+        if start_clicked {
+            self.start_splitter();
+        }
+    }
+}
+
+/// Small container-choice combo that rewrites the output file's ending
+/// (MP4 / MKV / MTS / M2TS / MPG / MOV) for muxed results.
+fn container_combo(ui: &mut egui::Ui, output: &mut String, id: &str) {
+    let choices: [(&str, &str); 6] = [
+        ("MP4", "mp4"),
+        ("MKV", "mkv"),
+        ("MTS (camera)", "mts"),
+        ("M2TS", "m2ts"),
+        ("MPG", "mpg"),
+        ("MOV", "mov"),
+    ];
+    let cur_ext = path_ext_lower(output);
+    let cur_label = choices
+        .iter()
+        .find(|(_, e)| *e == cur_ext)
+        .map(|(l, _)| *l)
+        .unwrap_or("File type");
+    let mut chosen: Option<&'static str> = None;
+    egui::ComboBox::from_id_source(id)
+        .selected_text(cur_label)
+        .width(175.0)
+        .show_ui(ui, |ui| {
+            for (label, ext) in choices {
+                if ui.selectable_label(cur_ext == ext, label).clicked() {
+                    chosen = Some(ext);
+                }
+            }
+        });
+    if let Some(ext) = chosen {
+        if !output.trim().is_empty() {
+            *output = Path::new(output.as_str())
+                .with_extension(ext)
+                .to_string_lossy()
+                .to_string();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(format: &str, quality: &str, acodec: &str, ach: &str, abr: u32, asr: u32, vbr: u32) -> Job {
+        Job {
+            source: "in.mp4".into(),
+            format: format.into(),
+            preset: "test".into(),
+            output: "out.bin".into(),
+            status: "Ready".into(),
+            width: 1920,
+            height: 1080,
+            fps: "25 fps".into(),
+            bitrate_kbps: vbr,
+            export_video: true,
+            export_audio: true,
+            quality: quality.into(),
+            audio_codec: acodec.into(),
+            audio_channels: ach.into(),
+            audio_bitrate_kbps: abr,
+            audio_sample_rate: asr,
+            split_mode: "Single file (no split)".into(),
+            split_disc: "DVD-9 (8.5 GB)".into(),
+            split_parts: 2,
+            split_seconds: 0.0,
+            authoring_export: "None".into(),
+        }
+    }
+
+    fn joined(args: &[String]) -> String {
+        args.join(" ")
+    }
+
+    #[test]
+    fn splash_stays_up_long_enough_and_uses_the_picture() {
+        assert!(SPLASH_TOTAL > 2.0, "the splash should stay up long enough to watch");
+        let (rgba, w, h) = splash_logo_pixels().expect("the splash picture should decode");
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    #[test]
+    fn attached_logo_decodes() {
+        let (rgba, w, h) = logo_pixels().expect("the attached picture should decode");
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    #[test]
+    fn blu_ray_uses_h264_mpegts_and_caps_bitrate() {
+        let j = job("Blu-ray", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000, 90000);
+        let a = joined(&build_ffmpeg_args(&j, "out.m2ts", 0, ""));
+        assert!(a.contains("libx264"), "{}", a);
+        assert!(a.contains("-b:v 40000k"), "{}", a);
+        assert!(a.contains("mpegts"), "{}", a);
+        assert!(a.contains("ac3"), "{}", a);
+        assert!(a.contains("-ac 6"), "{}", a);
+        assert!(a.contains("640k"), "{}", a);
+    }
+
+    #[test]
+    fn dvd_caps_bitrate_and_forces_48khz() {
+        let mut j = job("MPEG-2 DVD", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 448, 96000, 20000);
+        j.width = 720;
+        j.height = 576;
+        let a = joined(&build_ffmpeg_args(&j, "out.mpg", 0, ""));
+        assert!(a.contains("mpeg2video"), "{}", a);
+        assert!(a.contains("8000k"), "{}", a);
+        assert!(a.contains("scale=720:576"), "{}", a);
+        assert!(a.contains("-ar 48000"), "{}", a);
+    }
+
+    #[test]
+    fn lossless_multichannel_has_no_audio_bitrate() {
+        let j = job("FLAC Audio (Lossless)", "Highest Quality (VBR)", "FLAC Lossless", "5.1 Surround", 0, 96000, 8000);
+        let a = joined(&build_ffmpeg_args(&j, "out.flac", 0, ""));
+        assert!(a.contains("flac"), "{}", a);
+        assert!(a.contains("-ac 6"), "{}", a);
+        assert!(a.contains("96000"), "{}", a);
+        assert!(!a.contains("-b:a"), "{}", a);
+        assert!(a.contains("-vn"), "{}", a);
+    }
+
+    #[test]
+    fn two_pass_args_silent_first_pass() {
+        let j = job("Blu-ray", "Target Bitrate (2-Pass)", "LPCM Lossless (Blu-ray)", "5.1 Surround", 0, 48000, 40000);
+        let a1 = joined(&build_ffmpeg_args(&j, "out.m2ts", 1, "log"));
+        assert!(a1.contains("-pass 1"), "{}", a1);
+        assert!(a1.contains("null"), "{}", a1);
+        assert!(a1.contains("-an"), "{}", a1);
+        let a2 = joined(&build_ffmpeg_args(&j, "out.m2ts", 2, "log"));
+        assert!(a2.contains("-pass 2"), "{}", a2);
+        assert!(a2.contains("pcm_s24le"), "{}", a2);
+    }
+
+    #[test]
+    fn uhd_uses_hevc_main10_and_extensions_match() {
+        let j = job("Blu-ray UHD 4K", "Target Bitrate (1-Pass)", "TrueHD Lossless (copy from source)", "7.1 Surround", 0, 48000, 80000);
+        let a = joined(&build_ffmpeg_args(&j, "out.m2ts", 0, ""));
+        assert!(a.contains("libx265"), "{}", a);
+        assert!(a.contains("yuv420p10le"), "{}", a);
+        assert!(a.contains("-c:a copy"), "{}", a);
+        assert_eq!(format_ext("Blu-ray UHD 4K"), "m2ts");
+        assert_eq!(format_ext("WebM (VP9)"), "webm");
+        assert_eq!(format_ext("Apple ProRes"), "mov");
+        assert_eq!(format_ext("MPEG-2 DVD"), "mpg");
+        assert_eq!(format_ext("FLAC Audio (Lossless)"), "flac");
+    }
+
+    #[test]
+    fn atmos_streaming_uses_eac3_joc_layout_and_bitrate() {
+        let j = job("Atmos MP4 (E-AC-3 JOC)", "Target Bitrate (1-Pass)", "Dolby Atmos (E-AC-3 JOC)", "Atmos 5.1.4", 768, 48000, 12000);
+        let a = joined(&build_ffmpeg_args(&j, "out.mp4", 0, ""));
+        assert!(a.contains("-c:a eac3"), "{}", a);
+        assert!(a.contains("-channel_layout 5.1.4"), "{}", a);
+        assert!(a.contains("-ar 48000"), "{}", a);
+        assert!(a.contains("-b:a 768k"), "{}", a);
+        assert_eq!(format_ext("Atmos MP4 (E-AC-3 JOC)"), "mp4");
+        assert_eq!(channel_count("Atmos 7.1.4"), 8);
+        assert!(!audio_is_lossless("Dolby Atmos (E-AC-3 JOC)"));
+    }
+
+    #[test]
+    fn atmos_truehd_copies_audio_unchanged_to_mkv() {
+        let j = job("Atmos MKV (TrueHD)", "Target Bitrate (2-Pass)", "Dolby Atmos (TrueHD, copy from source)", "Atmos 7.1.4", 0, 48000, 25000);
+        let a = joined(&build_ffmpeg_args(&j, "out.mkv", 0, ""));
+        assert!(a.contains("-c:a copy"), "{}", a);
+        assert!(!a.contains("-b:a"), "{}", a);
+        assert_eq!(format_ext("Atmos MKV (TrueHD)"), "mkv");
+        let (codec, ch, abr, _rate) = default_audio_for_format("Atmos MKV (TrueHD)");
+        assert_eq!(codec, "Dolby Atmos (TrueHD, copy from source)");
+        assert_eq!(ch, "Atmos 7.1.4");
+        assert_eq!(abr, 0);
+    }
+
+    #[test]
+    fn path_mapping_longest_prefix_scope_and_boundary() {
+        let rules = vec![
+            PathMapping { from: r"D:\".into(), to: r"E:\Moved".into(), scope: "Source and output".into(), enabled: true },
+            PathMapping { from: r"D:\bbctomb".into(), to: r"D:\Videos".into(), scope: "Source and output".into(), enabled: true },
+            PathMapping { from: r"C:\Out".into(), to: r"D:\Rendered".into(), scope: "Output files only".into(), enabled: true },
+            PathMapping { from: r"D:\off".into(), to: r"D:\on".into(), scope: "Source and output".into(), enabled: false },
+        ];
+        // Longest matching From wins for sources and outputs.
+        assert_eq!(map_path_with_rules(r"D:\bbctomb\Episode 1.mp4", &rules, false), r"D:\Videos\Episode 1.mp4");
+        assert_eq!(map_path_with_rules(r"D:\bbctomb\Episode 1_1.mp4", &rules, true), r"D:\Videos\Episode 1_1.mp4");
+        // Output-only rule does not touch source paths.
+        assert_eq!(map_path_with_rules(r"C:\Out\clip.mp4", &rules, false), r"C:\Out\clip.mp4");
+        assert_eq!(map_path_with_rules(r"C:\Out\clip.mp4", &rules, true), r"D:\Rendered\clip.mp4");
+        // Folder boundary: D:\bbctomb must not rewrite D:\bbctomb2 (the
+        // D:\ rule does, by longest-prefix among matches).
+        assert_eq!(map_path_with_rules(r"D:\bbctomb2\clip.mp4", &rules, false), r"E:\Moved\bbctomb2\clip.mp4");
+        // Disabled rules are ignored.
+        assert_eq!(map_path_with_rules(r"D:\off\clip.mp4", &rules, false), r"E:\Moved\off\clip.mp4");
+    }
+
+    #[test]
+    fn tardis_palettes_are_blue_dominant() {
+        let d = dark_palette();
+        assert!(d.bg.b() > d.bg.r() && d.bg.g() > d.bg.r(), "dark bg {:?}", d.bg);
+        assert!(d.panel.b() > d.panel.r(), "dark panel {:?}", d.panel);
+        let l = light_palette();
+        assert!(l.bg.b() > l.bg.r() && l.panel.b() >= l.panel.r(), "light bg {:?}", l.bg);
+        assert!(l.title_bg.b() > l.title_bg.r(), "light title {:?}", l.title_bg);
+    }
+
+    #[test]
+    fn buttons_are_darker_and_interface_slightly_transparent() {
+        let d = dark_palette();
+        // Fills are at 70% opacity (text stays opaque).
+        assert_eq!(UI_ALPHA, 179);
+        assert_eq!(d.panel.a(), UI_ALPHA);
+        assert_eq!(d.bg.a(), UI_ALPHA);
+        assert_eq!(d.button_bg.a(), UI_ALPHA);
+        assert_eq!(d.title_bg.a(), UI_ALPHA);
+        assert_eq!(d.text.a(), 255);
+        // Dark-theme buttons sit well below the old bright header blue
+        // (#004782): resting fill is a deep navy.
+        assert!(d.button_bg.b() < 0x60, "button_bg {:?}", d.button_bg);
+        assert!(d.button_bg.g() < 0x40, "button_bg {:?}", d.button_bg);
+        // Light-theme buttons are darker than the pale panel behind them.
+        let l = light_palette();
+        assert_eq!(l.button_bg.a(), UI_ALPHA);
+        assert!(l.button_bg.b() < l.panel.b(), "light button {:?} panel {:?}", l.button_bg, l.panel);
+        assert!(l.button_bg.a() < 255);
+    }
+
+    #[test]
+    fn mp4_4k_estimate_is_bigger_than_1080p_and_source() {
+        // A 1-hour film at 1080p / 8000 kbps + 256 kbps audio.
+        let info = MediaInfo { duration_secs: 3600.0, width: 1920, height: 1080 };
+        let src_size = 3600u64 * (8000 + 256) * 1000 / 8;
+        let mut hd = job("H.264", "Target Bitrate (1-Pass)", "AAC", "Stereo (2.0)", 256, 48000, 8000);
+        let hd_size = estimated_output_bytes(&hd, &info, src_size);
+        assert_eq!(hd_size, src_size);
+        // Same film taken to 4K with the bitrate scaled for the pixels
+        // (as Export Settings now does): about 4x, never the same size.
+        hd.width = 3840;
+        hd.height = 2160;
+        hd.bitrate_kbps = 32000;
+        let uhd_size = estimated_output_bytes(&hd, &info, src_size);
+        assert!(uhd_size > src_size * 3, "4k {} vs src {}", uhd_size, src_size);
+        assert_ne!(uhd_size, src_size);
+        // Quality (CRF/VBR) mode: 4K pixels cost about 4x 1080p pixels.
+        let mut crf_hd = job("H.264", "High Quality (VBR)", "AAC", "Stereo (2.0)", 256, 48000, 8000);
+        let crf_hd_size = estimated_output_bytes(&crf_hd, &info, src_size);
+        crf_hd.width = 3840;
+        crf_hd.height = 2160;
+        let crf_uhd_size = estimated_output_bytes(&crf_hd, &info, src_size);
+        assert!(
+            crf_uhd_size > crf_hd_size * 3,
+            "crf 4k {} vs 1080p {}",
+            crf_uhd_size, crf_hd_size
+        );
+        // And the real ffmpeg args for that 4K MP4 re-encode the video
+        // scaled to 3840x2160 (never a stream copy of the source).
+        let a = joined(&build_ffmpeg_args(&hd, "film_4k.mp4", 0, ""));
+        assert!(a.contains("scale=3840:2160"), "{}", a);
+        assert!(a.contains("-c:v libx264"), "{}", a);
+        assert!(a.contains("-b:v 32000k"), "{}", a);
+        assert!(!a.contains("mpegts"), "{}", a);
+    }
+
+    #[test]
+    fn mp4_box_reader_finds_duration_and_dimensions() {
+        fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+            v.extend_from_slice(typ);
+            v.extend_from_slice(payload);
+            v
+        }
+        // mvhd v0: timescale 600 at payload offset 12, duration 25200 (=42s) at 16.
+        let mut mvhd = vec![0u8; 100];
+        mvhd[12..16].copy_from_slice(&600u32.to_be_bytes());
+        mvhd[16..20].copy_from_slice(&25200u32.to_be_bytes());
+        // tkhd: width/height are the last 8 bytes (16.16 fixed point).
+        let mut tkhd = vec![0u8; 92];
+        tkhd[84..88].copy_from_slice(&(1920u32 << 16).to_be_bytes());
+        tkhd[88..92].copy_from_slice(&(1080u32 << 16).to_be_bytes());
+        let mut bytes = bx(b"ftyp", b"isomisomiso2");
+        bytes.extend(bx(
+            b"moov",
+            &[
+                bx(b"mvhd", &mvhd),
+                bx(b"trak", &bx(b"tkhd", &tkhd)),
+            ]
+            .concat(),
+        ));
+        let path = std::env::temp_dir().join(format!(
+            "media_encoder_mp4probe_{}.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let info = probe_mp4(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!((info.duration_secs - 42.0).abs() < 0.01, "{:?}", info);
+        assert_eq!(info.width, 1920);
+        assert_eq!(info.height, 1080);
+    }
+
+    #[test]
+    fn preview_output_is_sized_for_settings_not_a_source_copy() {
+        let dir = std::env::temp_dir();
+        let src = dir.join(format!("media_encoder_src_{}.mp4", std::process::id()));
+        let dst = dir.join(format!("media_encoder_out_{}.mp4", std::process::id()));
+        std::fs::write(&src, vec![7u8; 1000]).unwrap();
+        let mut j = job("H.264", "Target Bitrate (1-Pass)", "AAC", "Stereo (2.0)", 256, 48000, 32000);
+        j.source = src.to_string_lossy().to_string();
+        j.output = dst.to_string_lossy().to_string();
+        j.width = 3840;
+        j.height = 2160;
+        let info = MediaInfo { duration_secs: 10.0, width: 1920, height: 1080 };
+        let target = estimated_output_bytes(&j, &info, 1000);
+        assert!(target > 10_000_000, "target {}", target);
+        assert!(write_preview_output(&j, &info, target));
+        let written = std::fs::metadata(&dst).unwrap().len();
+        let mut head = [0u8; 256];
+        {
+            let mut f = std::fs::File::open(&dst).unwrap();
+            let n = f.read(&mut head).unwrap();
+            assert!(String::from_utf8_lossy(&head[..n]).contains("3840x2160"));
+        }
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dst);
+        assert_eq!(written, target);
+        assert_ne!(written, 1000, "preview output must not be a copy of the source");
+    }
+
+    #[test]
+    fn dvd_ac3_is_capped_at_448_and_total_at_9800() {
+        // DVD-Video AC-3 ceiling is 448 kbps (not Blu-ray's 640).
+        let mut j = job("MPEG-2 DVD", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000, 7000);
+        j.width = 720;
+        j.height = 576;
+        j.fps = "25 fps".into();
+        let a = joined(&build_ffmpeg_args(&j, "out.mpg", 0, ""));
+        assert!(a.contains("-b:a 448k"), "{}", a);
+        assert!(!a.contains("640k"), "{}", a);
+        assert_eq!(effective_video_bitrate(&j), 7000);
+        // 5.1 PCM 24-bit/48k audio (~6,912 kbps) leaves only 2,888 kbps of
+        // video under the 9,800 combined DVD ceiling.
+        let pcm = job("MPEG-2 DVD", "Target Bitrate (1-Pass)", "WAV PCM 24-bit", "5.1 Surround", 0, 48000, 8000);
+        assert_eq!(job_audio_kbps_estimate(&pcm), 6912);
+        assert_eq!(effective_video_bitrate(&pcm), 9800 - 6912);
+        let a2 = joined(&build_ffmpeg_args(&pcm, "out.mpg", 0, ""));
+        assert!(a2.contains("-b:v 2888k"), "{}", a2);
+    }
+
+    #[test]
+    fn blu_ray_total_cap_and_spec_frame_sizes() {
+        // Blu-ray combined ceiling 48,000: 7.1 LPCM 24-bit/96k sound
+        // (18,432 kbps) pulls a 40,000 kbps video target down.
+        let mut j = job("Blu-ray", "Target Bitrate (1-Pass)", "LPCM Lossless (Blu-ray)", "7.1 Surround", 0, 96000, 40000);
+        // 96 kHz x 24-bit x 8 channels = 18,432 kbps of raw PCM.
+        assert_eq!(job_audio_kbps_estimate(&j), 18432);
+        assert_eq!(effective_video_bitrate(&j), 48000 - 18432);
+        // Allowed picture sizes are snapped to the disc spec.
+        assert_eq!(spec_frame_size("MPEG-2 DVD", 1920, 1080, "25 fps"), (720, 576));
+        assert_eq!(spec_frame_size("MPEG-2 DVD", 1920, 1080, "29.97 fps"), (720, 480));
+        assert_eq!(spec_frame_size("Blu-ray", 3840, 2160, "25 fps"), (1920, 1080));
+        assert_eq!(spec_frame_size("Blu-ray UHD 4K", 3840, 2160, "23.976 fps"), (3840, 2160));
+        assert_eq!(spec_frame_size("H.264", 1920, 1080, "25 fps"), (1920, 1080));
+        j.width = 3840;
+        j.height = 2160;
+        let a = joined(&build_ffmpeg_args(&j, "out.m2ts", 0, ""));
+        assert!(a.contains("scale=1920:1080"), "{}", a);
+    }
+
+    #[test]
+    fn fit_bitrate_keeps_a_title_on_one_disc() {
+        // Two hours at DVD-9 size: the fitted total must stay inside the
+        // usable capacity (4% overhead already allowed for in the fit).
+        let mut j = job("MPEG-2 DVD", "Target Bitrate (2-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000, 8000);
+        j.width = 720;
+        j.height = 576;
+        let cap = disc_capacity_bytes("DVD-9 (8.5 GB)");
+        assert!(cap > 7_000_000_000 && cap < 8_500_000_000, "{}", cap);
+        let fit = fit_bitrate_kbps(&j, 7200.0, cap);
+        assert!(fit > 100 && fit <= 8000, "fit {}", fit);
+        assert!(fit + 448 <= 9800, "fit {}", fit);
+        let bytes = (fit as u64 + 448) * 1000 * 7200 / 8;
+        assert!(bytes <= cap, "bytes {} cap {}", bytes, cap);
+        // BD-50 for a 2-hour 1080p title also fits under the 40,000 cap.
+        let bd = job("Blu-ray", "Target Bitrate (2-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000, 25000);
+        let fit_bd = fit_bitrate_kbps(&bd, 7200.0, disc_capacity_bytes("BD-50 (50 GB)"));
+        assert!(fit_bd > 25000 && fit_bd <= 40000, "fit_bd {}", fit_bd);
+        assert_eq!(fit_bitrate_kbps(&bd, 0.0, cap), 0);
+    }
+
+    #[test]
+    fn splitting_by_disc_and_by_parts() {
+        let mut j = job("MPEG-2 DVD", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000, 8000);
+        j.split_mode = "Split to fit disc size".into();
+        j.split_disc = "DVD-9 (8.5 GB)".into();
+        // 8,000 video + 448 audio = 8,448 kbps: one DVD-9 part holds about
+        // 7,905 MB usable, roughly 7,480 s; a 4-hour title needs 2 parts.
+        let seg = split_seconds_for(&j, 14400.0);
+        assert!(seg > 7000.0 && seg < 8000.0, "seg {}", seg);
+        assert_eq!(split_part_count(&j, 14400.0), 2);
+        assert_eq!(split_output_pattern(r"D:\Films\Episode 1_1.mpg"), r"D:\Films\Episode 1_1_%03d.mpg");
+        assert_eq!(split_part_path(r"D:\Films\Episode 1_1_video.mpg", 1), r"D:\Films\Episode 1_1_video_001.mpg");
+        let a = joined(&build_ffmpeg_args(&{ let mut s = j.clone(); s.split_seconds = seg; s }, r"D:\Films\Episode 1_1_%03d.mpg", 0, ""));
+        assert!(a.contains("-f segment"), "{}", a);
+        assert!(a.contains("-segment_time"), "{}", a);
+        assert!(a.contains("mpeg"), "{}", a);
+        assert!(!a.contains("-movflags"), "{}", a);
+        // Equal parts: 3 hours in 2 -> 5,400 s segments.
+        let mut e = j.clone();
+        e.split_mode = "Split into equal parts".into();
+        e.split_parts = 2;
+        assert!((split_seconds_for(&e, 10800.0) - 5400.0).abs() < 0.01);
+        assert_eq!(split_part_count(&e, 10800.0), 2);
+        // No split -> no segmenting.
+        let mut n = j.clone();
+        n.split_mode = "Single file (no split)".into();
+        assert_eq!(split_seconds_for(&n, 3600.0), 0.0);
+        assert_eq!(split_part_count(&n, 3600.0), 1);
+    }
+
+    #[test]
+    fn authoring_export_separate_streams_and_manifest() {
+        let mut j = job("MPEG-2 DVD", "Target Bitrate (2-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000, 7000);
+        j.width = 720;
+        j.height = 576;
+        j.fps = "25 fps".into();
+        j.output = r"D:\Films\Episode 1_1.mpg".into();
+        j.authoring_export = "DiscCraft".into();
+        assert_eq!(authoring_video_path(&j.output, &j.format), r"D:\Films\Episode 1_1_video.mpg");
+        assert_eq!(authoring_audio_path(&j.output, &j.audio_codec), r"D:\Films\Episode 1_1_audio.ac3");
+        assert_eq!(authoring_video_ext("Blu-ray"), "m2ts");
+        assert_eq!(authoring_audio_ext("WAV PCM 24-bit"), "wav");
+        // Video-only and audio-only encodes of the same job.
+        let mut vj = j.clone();
+        vj.export_audio = false;
+        let va = joined(&build_ffmpeg_args(&vj, &authoring_video_path(&j.output, &j.format), 0, ""));
+        assert!(va.contains("-an"), "{}", va);
+        assert!(!va.contains("-c:a"), "{}", va);
+        assert!(va.contains("scale=720:576"), "{}", va);
+        let mut aj = j.clone();
+        aj.export_video = false;
+        let aa = joined(&build_ffmpeg_args(&aj, &authoring_audio_path(&j.output, &j.audio_codec), 0, ""));
+        assert!(aa.contains("-vn"), "{}", aa);
+        assert!(aa.contains("ac3"), "{}", aa);
+        assert!(aa.contains("448k"), "{}", aa);
+        // Manifest names both files, the authoring target and the spec.
+        let m = authoring_manifest_text(&j, 3600.0);
+        assert!(m.contains("DiscCraft"), "{}", m);
+        assert!(m.contains("Episode 1_1_video.mpg"), "{}", m);
+        assert!(m.contains("Episode 1_1_audio.ac3"), "{}", m);
+        assert!(m.contains("720x576"), "{}", m);
+        // Encore Blu-ray variant: .m2ts video + .ac3 audio.
+        let b = job("Blu-ray", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000, 25000);
+        assert_eq!(authoring_video_path("film.m2ts", &b.format), "film_video.m2ts");
+        assert_eq!(authoring_audio_path("film.m2ts", &b.audio_codec), "film_audio.ac3");
+    }
+
+    #[test]
+    fn discraft_and_encore_presets_carry_split_and_authoring() {
+        let rows = default_preset_rows();
+        let find = |name: &str| rows.iter().find(|r| r.name == name).expect(name);
+        let dc = find("DVD PAL for DiscCraft (split to fit DVD-9)");
+        assert_eq!(dc.authoring_export, "DiscCraft");
+        assert_eq!(dc.split_mode, "Split to fit disc size");
+        assert_eq!(dc.split_disc, "DVD-9 (8.5 GB)");
+        assert_eq!(dc.audio_bitrate_kbps, 448);
+        let dc_bd = find("Blu-ray 1080p for DiscCraft (split to fit BD-50)");
+        assert_eq!(dc_bd.split_disc, "BD-50 (50 GB)");
+        let en = find("Blu-ray 1080p for Adobe Encore");
+        assert_eq!(en.authoring_export, "Adobe Encore");
+        assert_eq!(en.audio_bitrate_kbps, 640);
+        let uhd = find("UHD Blu-ray for DiscCraft (split to fit BD-100)");
+        assert_eq!(uhd.split_disc, "UHD BD-100 (100 GB)");
+        // Every DVD preset respects the DVD AC-3 ceiling of 448 kbps.
+        for r in rows.iter().filter(|r| r.format.to_lowercase().contains("dvd")) {
+            if r.audio_codec.to_lowercase().contains("ac-3") {
+                assert!(r.audio_bitrate_kbps <= 448, "{} {}", r.name, r.audio_bitrate_kbps);
+            }
+        }
+    }
+
+    #[test]
+    fn real_ffmpeg_split_and_authoring_end_to_end() {
+        // Skips (passes) when ffmpeg is not on this machine; where it is,
+        // this drives the real encode path (run_ffmpeg_encode) for a
+        // DiscCraft authoring export split into 2 equal parts.
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        let probe = find_tool("ffprobe").unwrap_or_default();
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_e2e_{}", std::process::id());
+        let src = dir.join(format!("{}_src.mpg", stem));
+        let made = std::process::Command::new(&ff)
+            .args([
+                "-y", "-f", "lavfi", "-i", "testsrc=size=720x576:rate=25:duration=12",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+                "-c:v", "mpeg2video", "-b:v", "7000k", "-c:a", "ac3", "-b:a", "448k", "-ar", "48000",
+                &src.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let mut j = job("MPEG-2 DVD", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "Stereo (2.0)", 448, 48000, 7000);
+        j.source = src.to_string_lossy().to_string();
+        j.output = dir.join(format!("{}_1.mpg", stem)).to_string_lossy().to_string();
+        j.width = 720;
+        j.height = 576;
+        j.fps = "25 fps".into();
+        j.split_mode = "Split into equal parts".into();
+        j.split_parts = 2;
+        j.authoring_export = "DiscCraft".into();
+        let (tx, rx) = mpsc::channel();
+        run_ffmpeg_encode(j.clone(), tx, &ff, &probe);
+        let mut ok = None;
+        while let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let EncodeMsg::Finished(f) = msg {
+                ok = Some(f);
+                break;
+            }
+        }
+        assert_eq!(ok, Some(true));
+        let vp0 = split_part_path(&authoring_video_path(&j.output, &j.format), 0);
+        let vp1 = split_part_path(&authoring_video_path(&j.output, &j.format), 1);
+        let ap0 = split_part_path(&authoring_audio_path(&j.output, &j.audio_codec), 0);
+        assert!(Path::new(&vp0).exists(), "{}", vp0);
+        assert!(Path::new(&vp1).exists(), "{}", vp1);
+        assert!(Path::new(&ap0).exists(), "{}", ap0);
+        let manifest = std::fs::read_to_string(authoring_path(&j.output, "authoring", "txt")).unwrap();
+        assert!(manifest.contains("DiscCraft"), "{}", manifest);
+        assert!(manifest.contains("_video_000.mpg"), "{}", manifest);
+        for f in [vp0, vp1, ap0, split_part_path(&authoring_audio_path(&j.output, &j.audio_codec), 1)] {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_file(authoring_path(&j.output, "authoring", "txt"));
+        let _ = std::fs::remove_file(src);
+    }
+
+    #[test]
+    fn preview_split_and_authoring_write_part_files() {
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_split_{}", std::process::id());
+        let src = dir.join(format!("{}.mp4", stem));
+        std::fs::write(&src, vec![3u8; 2000]).unwrap();
+        let info = MediaInfo { duration_secs: 3600.0, width: 1920, height: 1080 };
+        // Split preview: 2 equal parts of a 1-hour encode.
+        let mut j = job("MPEG-2 DVD", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "Stereo (2.0)", 192, 48000, 7000);
+        j.source = src.to_string_lossy().to_string();
+        j.output = dir.join(format!("{}_1.mpg", stem)).to_string_lossy().to_string();
+        j.split_mode = "Split into equal parts".into();
+        j.split_parts = 2;
+        let target = estimated_output_bytes(&j, &info, 2000);
+        assert!(write_preview_output(&j, &info, target));
+        let p0 = split_part_path(&j.output, 0);
+        let p1 = split_part_path(&j.output, 1);
+        assert_eq!(std::fs::metadata(&p0).unwrap().len(), target / 2);
+        assert_eq!(std::fs::metadata(&p1).unwrap().len(), target - target / 2);
+        let _ = std::fs::remove_file(&p0);
+        let _ = std::fs::remove_file(&p1);
+        // Authoring preview: separate video/audio files + manifest.
+        let mut a = j.clone();
+        a.split_mode = "Single file (no split)".into();
+        a.authoring_export = "Adobe Encore".into();
+        assert!(write_preview_output(&a, &info, target));
+        let vp = authoring_video_path(&a.output, &a.format);
+        let ap = authoring_audio_path(&a.output, &a.audio_codec);
+        let mp = authoring_path(&a.output, "authoring", "txt");
+        assert!(std::fs::metadata(&vp).unwrap().len() > 0);
+        assert!(std::fs::metadata(&ap).unwrap().len() > 0);
+        let manifest = std::fs::read_to_string(&mp).unwrap();
+        assert!(manifest.contains("Adobe Encore"), "{}", manifest);
+        for f in [&vp, &ap, &mp] {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn mts_and_m2ts_formats_ext_caps_and_args() {
+        // Endings: camera files stay .mts, transport streams .m2ts.
+        assert_eq!(format_ext("MTS (AVCHD)"), "mts");
+        assert_eq!(format_ext("M2TS Transport Stream"), "m2ts");
+        assert_eq!(format_ext("MKV (Matroska)"), "mkv");
+        assert!(is_ts_format("MTS (AVCHD)"));
+        assert!(is_disc_format("MTS (AVCHD)"));
+        assert!(is_disc_format("M2TS Transport Stream"));
+        // .mts/.m2ts sources are video files for search/browse.
+        assert_eq!(extension_category(Path::new("clip.mts")), 0);
+        assert_eq!(extension_category(Path::new("clip.m2ts")), 0);
+        // AVCHD ceiling: 24,000 kbps video, 40,000 combined.
+        assert_eq!(disc_bitrate_cap("MTS (AVCHD)"), 24000);
+        assert_eq!(disc_total_cap("MTS (AVCHD)"), 40000);
+        assert_eq!(disc_bitrate_cap("M2TS Transport Stream"), 40000);
+        let (acodec, ach, abr, _ar) = default_audio_for_format("MTS (AVCHD)");
+        assert_eq!(acodec, "AC-3 (Dolby Digital)");
+        assert_eq!(ach, "5.1 Surround");
+        assert_eq!(abr, 384);
+        let j = job("MTS (AVCHD)", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000, 90000);
+        let a = joined(&build_ffmpeg_args(&j, "cam.mts", 0, ""));
+        assert!(a.contains("-c:v libx264"), "{}", a);
+        assert!(a.contains("-b:v 24000k"), "{}", a);
+        assert!(a.contains("-profile:v high"), "{}", a);
+        assert!(a.contains("-level 4.1"), "{}", a);
+        assert!(a.contains("-f mpegts"), "{}", a);
+        assert!(a.contains("-c:a ac3"), "{}", a);
+        // Splitting an MTS encode numbers .mts parts via mpegts segments.
+        let mut s = j.clone();
+        s.split_seconds = 600.0;
+        let sa = joined(&build_ffmpeg_args(&s, "cam_%03d.mts", 0, ""));
+        assert!(sa.contains("-f segment"), "{}", sa);
+        assert!(sa.contains("-segment_format mpegts"), "{}", sa);
+        // Presets exist for MTS output and for stream-copy remuxes.
+        let rows = default_preset_rows();
+        let mts = rows.iter().find(|r| r.name == "MTS AVCHD 1080p50 (AC-3)").expect("mts preset");
+        assert_eq!(mts.format, "MTS (AVCHD)");
+        assert_eq!(mts.audio_bitrate_kbps, 384);
+        let remux = rows.iter().find(|r| r.name == "Remux MTS to MKV (stream copy)").expect("remux preset");
+        assert_eq!(remux.quality, "Stream Copy (No Re-encode)");
+        assert_eq!(remux.format, "MKV (Matroska)");
+    }
+
+    #[test]
+    fn stream_copy_remux_copies_streams_and_keeps_size() {
+        assert!(is_stream_copy_quality("Stream Copy (No Re-encode)"));
+        assert!(!is_stream_copy_quality("Target Bitrate (1-Pass)"));
+        let mut j = job("MKV (Matroska)", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000, 8000);
+        j.source = "Holiday.mts".into();
+        let a = joined(&build_ffmpeg_args(&j, "Holiday.mkv", 0, ""));
+        assert!(a.contains("-c:v copy"), "{}", a);
+        assert!(a.contains("-c:a copy"), "{}", a);
+        assert!(!a.contains("scale="), "{}", a);
+        assert!(!a.contains("-b:v"), "{}", a);
+        assert!(!a.contains("libx264"), "{}", a);
+        // The estimate for a remux is the source size itself.
+        let info = MediaInfo { duration_secs: 3600.0, width: 1920, height: 1080 };
+        assert_eq!(estimated_output_bytes(&j, &info, 123456789), 123456789);
+        assert_eq!(audio_encoder_for_codec("Copy from source (unchanged)"), "copy");
+    }
+
+    #[test]
+    fn splitter_arg_builders() {
+        let split = joined(&build_split_copy_args("Holiday.mts", "Holiday_%03d.mts", 600.0));
+        assert!(split.contains("-c copy"), "{}", split);
+        assert!(split.contains("-f segment"), "{}", split);
+        assert!(split.contains("-segment_time 600"), "{}", split);
+        assert!(split.contains("-segment_format mpegts"), "{}", split);
+        assert!(split.contains("-reset_timestamps 1"), "{}", split);
+        let list = concat_list_text(&[
+            r"D:\Films\Holiday_000.mts".into(),
+            "it's a clip.mts".into(),
+        ]);
+        assert!(list.contains("file 'D:\\Films\\Holiday_000.mts'"), "{}", list);
+        assert!(list.contains("'\\''"), "{}", list);
+        let join = joined(&build_join_copy_args("list.txt", "Holiday_joined.mts"));
+        assert!(join.contains("-f concat -safe 0"), "{}", join);
+        assert!(join.contains("-c copy"), "{}", join);
+        let comb = joined(&build_combine_copy_args("Film_video.m2ts", "Film_video_audio.ac3", "Film_combined.mkv"));
+        assert!(comb.contains("-map 0:v:0"), "{}", comb);
+        assert!(comb.contains("-map 1:a:0"), "{}", comb);
+        assert!(comb.contains("-c copy"), "{}", comb);
+        // Combine with a subtitle track joins all three inputs.
+        let comb_sub = joined(&build_combine_copy_args_with_subtitle(
+            "Film_video.m2ts",
+            "Film_audio.ac3",
+            "Film.sup",
+            "Film.mkv",
+        ));
+        assert!(comb_sub.contains("-i Film.sup"), "{}", comb_sub);
+        assert!(comb_sub.contains("-map 2:s:0"), "{}", comb_sub);
+        assert_eq!(elementary_stream_format("video", "h264"), ("h264", Some("h264")));
+        assert_eq!(elementary_stream_format("audio", "ac3"), ("ac3", Some("ac3")));
+        assert_eq!(elementary_stream_format("audio", "aac").1, Some("adts"));
+        assert_eq!(
+            elementary_stream_format("subtitle", "hdmv_pgs_subtitle"),
+            ("sup", Some("sup"))
+        );
+        assert_eq!(elementary_stream_format("audio", "mlp"), ("mka", None));
+        assert_eq!(container_segment_format("a.mts"), Some("mpegts"));
+        assert_eq!(container_segment_format("a.mkv"), Some("matroska"));
+        assert_eq!(container_segment_format("a.mp4"), Some("mp4"));
+        assert_eq!(container_segment_format("a.xyz"), None);
+        // 100 MB file of 1000 s, 10 MB parts -> 100 s segments.
+        assert!((segment_secs_for_part_size(100_000_000, 1000.0, 10_000_000) - 100.0).abs() < 0.01);
+        assert_eq!(segment_secs_for_part_size(0, 1000.0, 1000), 0.0);
+    }
+
+    fn mux_input(path: &str, streams: Vec<MediaStream>) -> MuxInput {
+        MuxInput {
+            path: path.into(),
+            streams,
+            duration_secs: 100.0,
+            size_bytes: 1_000_000,
+            error: String::new(),
+        }
+    }
+
+    fn track(index: u32, kind: &str, codec: &str, lang: &str, delay: i64) -> MediaStream {
+        MediaStream {
+            index,
+            kind: kind.into(),
+            codec: codec.into(),
+            width: 0,
+            height: 0,
+            channels: 0,
+            language: lang.into(),
+            selected: true,
+            delay_ms: delay,
+        }
+    }
+
+    #[test]
+    fn mux_args_copy_every_ticked_track_with_its_delay_and_language() {
+        let inputs = vec![
+            mux_input(
+                r"D:\Videos\Film_video.m2ts",
+                vec![
+                    track(0, "video", "h264", "", 0),
+                    track(1, "audio", "ac3", "eng", 250),
+                ],
+            ),
+            mux_input(
+                r"D:\Videos\Film_subtitle.sup",
+                vec![track(0, "subtitle", "hdmv_pgs_subtitle", "deu", 0)],
+            ),
+        ];
+        let a = joined(&build_mux_args(&inputs, "", r"D:\Videos\Film_muxed.m2ts"));
+        // The same file opens twice: its tracks have different delays.
+        assert_eq!(
+            a.matches("-i D:\\Videos\\Film_video.m2ts").count(),
+            2,
+            "{}",
+            a
+        );
+        assert!(a.contains("-itsoffset 0.250"), "{}", a);
+        assert!(a.contains("-map 0:0"), "{}", a);
+        assert!(a.contains("-map 1:1"), "{}", a);
+        assert!(a.contains("-map 2:0"), "{}", a);
+        assert!(a.contains("-c copy"), "{}", a);
+        assert!(a.contains("-metadata:s:a:0 language=eng"), "{}", a);
+        assert!(a.contains("-metadata:s:s:0 language=deu"), "{}", a);
+        assert!(a.ends_with("D:\\Videos\\Film_muxed.m2ts"), "{}", a);
+        assert!(!a.contains("-movflags"), "{}", a);
+        let mp4 = joined(&build_mux_args(&inputs, "", "out.mp4"));
+        assert!(mp4.contains("-movflags +faststart"), "{}", mp4);
+    }
+
+    #[test]
+    fn mux_args_normalise_negative_delays_and_skip_unticked_tracks() {
+        let mut inputs = vec![mux_input(
+            "a.mkv",
+            vec![
+                track(0, "video", "h264", "", -500),
+                track(1, "audio", "aac", "", 0),
+            ],
+        )];
+        inputs[0].streams[1].selected = false;
+        let a = joined(&build_mux_args(&inputs, "", "out.mkv"));
+        assert!(!a.contains("-itsoffset"), "{}", a);
+        assert!(a.contains("-map 0:0"), "{}", a);
+        assert!(!a.contains("-map 0:1"), "{}", a);
+        // A mixed set keeps the relative 500 ms: earliest at 0, later 0.5 s.
+        let inputs = vec![
+            mux_input("a.mkv", vec![track(0, "video", "h264", "", -500)]),
+            mux_input("b.ac3", vec![track(0, "audio", "ac3", "", 0)]),
+        ];
+        let a = joined(&build_mux_args(&inputs, "", "out.mkv"));
+        assert!(a.contains("-itsoffset 0.500 -i b.ac3"), "{}", a);
+        assert!(!a.contains("-itsoffset -"), "{}", a);
+    }
+
+    #[test]
+    fn mux_segment_args_split_like_tsmuxer() {
+        let inputs = vec![mux_input(
+            "a.m2ts",
+            vec![track(0, "video", "h264", "", 0)],
+        )];
+        let a = joined(&build_mux_segment_args(
+            &inputs,
+            "",
+            r"D:\V\a_%03d.m2ts",
+            600.0,
+        ));
+        assert!(a.contains("-f segment"), "{}", a);
+        assert!(a.contains("-segment_time 600"), "{}", a);
+        assert!(a.contains("-segment_format mpegts"), "{}", a);
+        assert!(a.contains("-reset_timestamps 1"), "{}", a);
+        assert!(!a.contains("-movflags"), "{}", a);
+        assert!(a.ends_with(r"D:\V\a_%03d.m2ts"), "{}", a);
+    }
+
+    #[test]
+    fn tsmuxer_chapters_become_ffmetadata() {
+        let text = "CHAPTER01=00:00:00.000\nCHAPTER01NAME=Intro\nCHAPTER02=00:01:00.000\nCHAPTER02NAME=Second\n";
+        let meta = chapter_metadata_text(text, 120.0).unwrap();
+        assert!(meta.starts_with(";FFMETADATA1"), "{}", meta);
+        assert!(meta.contains("START=0\nEND=60000"), "{}", meta);
+        assert!(meta.contains("title=Intro"), "{}", meta);
+        assert!(meta.contains("START=60000\nEND=120000"), "{}", meta);
+        let already = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\n";
+        assert_eq!(chapter_metadata_text(already, 10.0).unwrap(), already);
+        assert!(chapter_metadata_text("hello", 10.0).is_none());
+        assert_eq!(parse_hhmmss("01:02:03.500"), Some(3723.5));
+        assert_eq!(parse_hhmmss("02:03"), Some(123.0));
+        assert!(mux_output_suggestion(r"D:\V\Film.m2ts").ends_with("Film_muxed.m2ts"));
+        assert_eq!(fmt_clock(3725.0), "1:02:05");
+        assert_eq!(fmt_clock(65.0), "1:05");
+    }
+
+    #[test]
+    fn stream_listing_and_demux_names() {
+        let flat = "streams.stream.0.index=0\nstreams.stream.0.codec_name=\"h264\"\nstreams.stream.0.codec_type=\"video\"\nstreams.stream.0.width=1920\nstreams.stream.0.height=1080\nstreams.stream.1.index=1\nstreams.stream.1.codec_name=\"ac3\"\nstreams.stream.1.codec_type=\"audio\"\nstreams.stream.1.channels=6\nstreams.stream.1.tags.language=\"eng\"\nstreams.stream.2.index=2\nstreams.stream.2.codec_name=\"hdmv_pgs_subtitle\"\nstreams.stream.2.codec_type=\"subtitle\"\nstreams.stream.2.tags.language=\"eng\"\n";
+        let streams = parse_streams_flat(flat);
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0].kind, "video");
+        assert_eq!(streams[0].width, 1920);
+        assert_eq!(streams[1].channels, 6);
+        assert_eq!(streams[1].language, "eng");
+        let names = demux_output_paths(r"D:\Films\Film.mts", r"D:\Out", &streams);
+        assert!(names[0].ends_with("Film_video.h264"), "{:?}", names);
+        assert!(names[1].ends_with("Film_audio_1.ac3"), "{:?}", names);
+        assert!(names[2].ends_with("Film_subtitle_1.sup"), "{:?}", names);
+        // Unticked streams get no file.
+        let mut off = streams.clone();
+        off[1].selected = false;
+        let names2 = demux_output_paths(r"D:\Films\Film.mts", r"D:\Out", &off);
+        assert!(names2[1].is_empty(), "{:?}", names2);
+        assert!(names2[2].ends_with("Film_subtitle_1.sup"), "{:?}", names2);
+        // ffmpeg -i fallback listing.
+        let text = "  Stream #0:0[0x1011]: Video: h264 (High) ([27][0][0][0] / 0x001B), yuv420p, 1920x1080 [SAR 1:1 DAR 16:9], 25 fps\n  Stream #0:1(eng): Audio: ac3 ([129][0][0][0] / 0x0081), 48000 Hz, 5.1(side), fltp, 448 kb/s\n  Stream #0:2(eng): Subtitle: hdmv_pgs_subtitle ([144][0][0][0] / 0x0090)\n";
+        let f = parse_streams_ffmpeg(text);
+        assert_eq!(f.len(), 3, "{:?}", f);
+        assert_eq!(f[0].codec, "h264");
+        assert_eq!((f[0].width, f[0].height), (1920, 1080));
+        assert_eq!(f[1].channels, 6);
+        assert_eq!(f[1].language, "eng");
+        assert_eq!(f[2].kind, "subtitle");
+    }
+
+    #[test]
+    fn ts_byte_split_and_join_round_trip() {
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_tssplit_{}", std::process::id());
+        let src = dir.join(format!("{}.mts", stem));
+        // 100 TS packets (188 bytes each) with a visible byte pattern.
+        let mut bytes: Vec<u8> = Vec::new();
+        for i in 0..(188u32 * 100) {
+            bytes.push((i % 251) as u8);
+        }
+        std::fs::write(&src, &bytes).unwrap();
+        let src_s = src.to_string_lossy().to_string();
+        // Ask for ~5000-byte parts: rounded up to whole packets (27*188).
+        let parts = split_ts_file(&src_s, 5000).unwrap();
+        assert_eq!(parts.len(), 4, "{:?}", parts);
+        assert_eq!(std::fs::metadata(&parts[0]).unwrap().len(), 27 * 188);
+        assert_eq!(std::fs::metadata(&parts[3]).unwrap().len(), 19 * 188);
+        // Numbered-part discovery finds them in order from any part.
+        assert_eq!(find_numbered_parts(&parts[0]), parts);
+        assert_eq!(collect_named_parts(&src_s), parts);
+        assert!(joined_output_path(&parts[0]).ends_with(&format!("{}_joined.mts", stem)));
+        // Joining the parts back together reproduces the original bytes.
+        let joined_path = dir.join(format!("{}_joined.mts", stem));
+        join_files_binary(&parts, &joined_path.to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read(&joined_path).unwrap(), bytes);
+        for f in &parts {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_file(&joined_path);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn real_ffmpeg_split_join_combine_mts_end_to_end() {
+        // Skips (passes) when ffmpeg is not on this machine; where it
+        // is, this drives the real splitter/muxer (run_splitter_job):
+        // make a camera-style .mts, split it by time (stream copy),
+        // join the parts back, and combine a video-only + audio-only
+        // pair the other way.
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        let probe = find_tool("ffprobe").unwrap_or_default();
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_spx_{}", std::process::id());
+        let src = dir.join(format!("{}.mts", stem));
+        let run = |args: &[&str]| {
+            std::process::Command::new(&ff)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
+        let made = run(&[
+            "-y", "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=25:duration=12",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=12",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25",
+            "-c:a", "ac3", "-b:a", "384k", "-ar", "48000",
+            &src.to_string_lossy(),
+        ]);
+        if !made {
+            return;
+        }
+        let drain = |job: SplitterJob| -> (bool, String) {
+            let (tx, rx) = mpsc::channel::<SplitMsg>();
+            run_splitter_job(job, ff.clone(), probe.clone(), tx);
+            let mut last = (false, String::new());
+            while let Ok(msg) = rx.recv_timeout(Duration::from_secs(30)) {
+                match msg {
+                    SplitMsg::Progress(_) => {}
+                    SplitMsg::Done(ok, m) => {
+                        last = (ok, m);
+                        break;
+                    }
+                }
+            }
+            last
+        };
+        // Split every 5 seconds by stream copy.
+        let base = src.to_string_lossy().to_string();
+        let (ok, msg) = drain(SplitterJob {
+            mode: "split".into(),
+            source: base.clone(),
+            audio: String::new(),
+            subtitle: String::new(),
+            files: Vec::new(),
+            output: base.clone(),
+            split_by: "time".into(),
+            segment_secs: 5.0,
+            parts: 2,
+            size_mb: 700,
+            streams: Vec::new(),
+            mux_inputs: Vec::new(),
+            chapters: String::new(),
+        });
+        assert!(ok, "split failed: {}", msg);
+        let parts = collect_named_parts(&base);
+        assert!(parts.len() >= 2, "parts {:?} ({})", parts, msg);
+        // Join the parts back into one file and probe it.
+        let joined_p = dir.join(format!("{}_joined.mts", stem));
+        let joined_s = joined_p.to_string_lossy().to_string();
+        let (ok2, msg2) = drain(SplitterJob {
+            mode: "join".into(),
+            source: String::new(),
+            audio: String::new(),
+            subtitle: String::new(),
+            files: parts.clone(),
+            output: joined_s.clone(),
+            split_by: "time".into(),
+            segment_secs: 600.0,
+            parts: 2,
+            size_mb: 700,
+            streams: Vec::new(),
+            mux_inputs: Vec::new(),
+            chapters: String::new(),
+        });
+        assert!(ok2, "join failed: {}", msg2);
+        assert!(joined_p.is_file());
+        if !probe.is_empty() {
+            let dur = probe_duration_secs(&joined_s, &probe);
+            assert!(dur > 9.0, "joined duration {}", dur);
+        }
+        // Combine a video-only file + the sound from the same source.
+        let vonly = dir.join(format!("{}_video.mts", stem));
+        let aonly = dir.join(format!("{}_audio.ac3", stem));
+        let combined = dir.join(format!("{}_combined.mkv", stem));
+        assert!(run(&[
+            "-y", "-i", &src.to_string_lossy(), "-an", "-c", "copy",
+            &vonly.to_string_lossy(),
+        ]));
+        assert!(run(&[
+            "-y", "-i", &src.to_string_lossy(), "-vn", "-c", "copy",
+            &aonly.to_string_lossy(),
+        ]));
+        let (ok3, msg3) = drain(SplitterJob {
+            mode: "combine".into(),
+            source: vonly.to_string_lossy().to_string(),
+            audio: aonly.to_string_lossy().to_string(),
+            subtitle: String::new(),
+            files: Vec::new(),
+            output: combined.to_string_lossy().to_string(),
+            split_by: "time".into(),
+            segment_secs: 600.0,
+            parts: 2,
+            size_mb: 700,
+            streams: Vec::new(),
+            mux_inputs: Vec::new(),
+            chapters: String::new(),
+        });
+        assert!(ok3, "combine failed: {}", msg3);
+        if !probe.is_empty() {
+            let out = std::process::Command::new(&probe)
+                .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", &combined.to_string_lossy()])
+                .output();
+            if let Ok(out) = out {
+                let s = String::from_utf8_lossy(&out.stdout).to_string();
+                assert!(s.contains("video") && s.contains("audio"), "streams: {}", s);
+            }
+        }
+        // Mux: the tsMuxer-style input list puts the picture file and the
+        // sound file into one file (the sound shifted by a delay).
+        let vs = probe_streams(&vonly.to_string_lossy(), &probe, &ff).expect("video tracks");
+        let as_ = probe_streams(&aonly.to_string_lossy(), &probe, &ff).expect("audio tracks");
+        let muxed = dir.join(format!("{}_muxed.mkv", stem));
+        let (ok5, msg5) = drain(SplitterJob {
+            mode: "mux".into(),
+            source: String::new(),
+            audio: String::new(),
+            subtitle: String::new(),
+            files: Vec::new(),
+            output: muxed.to_string_lossy().to_string(),
+            split_by: "none".into(),
+            segment_secs: 0.0,
+            parts: 2,
+            size_mb: 700,
+            streams: Vec::new(),
+            mux_inputs: vec![
+                MuxInput {
+                    path: vonly.to_string_lossy().to_string(),
+                    streams: vs,
+                    ..Default::default()
+                },
+                MuxInput {
+                    path: aonly.to_string_lossy().to_string(),
+                    streams: as_,
+                    ..Default::default()
+                },
+            ],
+            chapters: String::new(),
+        });
+        assert!(ok5, "mux failed: {}", msg5);
+        if !probe.is_empty() {
+            let out = std::process::Command::new(&probe)
+                .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", &muxed.to_string_lossy()])
+                .output();
+            if let Ok(out) = out {
+                let s = String::from_utf8_lossy(&out.stdout).to_string();
+                assert!(s.contains("video") && s.contains("audio"), "muxed streams: {}", s);
+            }
+        }
+        for f in &parts {
+            let _ = std::fs::remove_file(f);
+        }
+        // Demux: list the streams inside the source and extract them all.
+        let streams = probe_streams(&base, &probe, &ff).expect("stream list");
+        assert!(streams.iter().any(|s| s.kind == "video"), "{:?}", streams);
+        assert!(streams.iter().any(|s| s.kind == "audio"), "{:?}", streams);
+        let demux_dir = dir.join(format!("{}_demux", stem));
+        let (ok4, msg4) = drain(SplitterJob {
+            mode: "demux".into(),
+            source: base.clone(),
+            audio: String::new(),
+            subtitle: String::new(),
+            files: Vec::new(),
+            output: demux_dir.to_string_lossy().to_string(),
+            split_by: "time".into(),
+            segment_secs: 600.0,
+            parts: 2,
+            size_mb: 700,
+            streams: streams.clone(),
+            mux_inputs: Vec::new(),
+            chapters: String::new(),
+        });
+        assert!(ok4, "demux failed: {}", msg4);
+        let extracted: Vec<std::path::PathBuf> = std::fs::read_dir(&demux_dir)
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(extracted.len() >= 2, "extracted {:?} ({})", extracted, msg4);
+        for f in &extracted {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_dir(&demux_dir);
+        for f in [
+            &src,
+            &joined_p,
+            &vonly,
+            &aonly,
+            &combined,
+            &muxed,
+        ] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}

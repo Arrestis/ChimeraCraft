@@ -1,0 +1,15 @@
+# Build output and local artefacts (never published)
+target/
+shots/
+*.pdb
+*.exe
+*.zip
+*.tar.gz
+*.dmg
+*.log
+build-*.txt
+run-*.txt
+test-*.txt
+arm-check.txt
+.DS_Store
+Thumbs.db
