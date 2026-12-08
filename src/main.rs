@@ -10184,6 +10184,10 @@ impl App {
                     ui.add_space(4.0);
                 }
                 ui.label("ChimeraCraft — queue, presets and watch folders for converting audio and video.");
+                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.add_space(4.0);
+                ui.label("Licence: GNU General Public License v3 or later (GPL-3.0-or-later). ChimeraCraft is free software: you may share and change it under those terms. It comes with NO WARRANTY. The full licence text (LICENSE) is included with every download.");
+                ui.hyperlink_to("Read the GPL v3 online", "https://www.gnu.org/licenses/gpl-3.0.html");
                 ui.add_space(6.0);
                 ui.label("How to use:");
                 ui.label("• Click + in the Queue (or drag a file onto the window) to add a source.");

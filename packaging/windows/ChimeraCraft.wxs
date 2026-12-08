@@ -5,7 +5,7 @@
   Build it (from the repository root, after the release cargo build):
     wix build packaging/windows/ChimeraCraft.wxs -arch x64
       -d Version=0.5.0
-      -d BinDir=(folder holding ChimeraCraft.exe, the manual PDF and README.txt)
+      -d BinDir=(folder holding ChimeraCraft.exe, the manual PDF, README.txt and LICENSE.txt)
       -o ChimeraCraft-v0.5.0-windows-x64.msi
 
   The release workflow builds one .msi per Windows architecture
@@ -41,6 +41,9 @@
         <Component Id="ChimeraCraftReadmeComponent" Guid="{7BEBA423-CBA5-4B5F-BEF6-3E63013730C8}">
           <File Id="ChimeraCraftReadme" Name="README.txt" Source="$(var.BinDir)\README.txt" KeyPath="yes" />
         </Component>
+        <Component Id="ChimeraCraftLicenseComponent" Guid="{3B0E6A0D-5C2F-4C61-9E7B-2D4A1F8C6E53}">
+          <File Id="ChimeraCraftLicense" Name="LICENSE.txt" Source="$(var.BinDir)\LICENSE.txt" KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -52,6 +55,7 @@
       <ComponentRef Id="ChimeraCraftExeComponent" />
       <ComponentRef Id="ChimeraCraftManualComponent" />
       <ComponentRef Id="ChimeraCraftReadmeComponent" />
+      <ComponentRef Id="ChimeraCraftLicenseComponent" />
     </Feature>
 
     <!-- No custom UI tables: Windows Installer shows its own basic

@@ -133,6 +133,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" \
              "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/${{ matrix.out_name }}"
           cp README.md "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/README.txt"
+          cp LICENSE "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/LICENSE.txt"
           cp "docs/ChimeraCraft-Manual.pdf" \
              "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/ChimeraCraft-Manual.pdf"
 
@@ -182,6 +183,8 @@ jobs:
           chmod 0755 dist/pkgroot/usr/bin/chimeracraft
           cp docs/ChimeraCraft-Manual.pdf dist/pkgroot/usr/share/doc/chimeracraft/
           cp README.md dist/pkgroot/usr/share/doc/chimeracraft/README.md
+          cp LICENSE dist/pkgroot/usr/share/doc/chimeracraft/copyright
+          cp LICENSE dist/rpmsrc/LICENSE
           cp packaging/linux/chimeracraft.desktop dist/pkgroot/usr/share/applications/
           cp packaging/linux/chimeracraft.png dist/pkgroot/usr/share/icons/hicolor/512x512/apps/
           cp "$BIN" dist/rpmsrc/chimeracraft
@@ -214,7 +217,7 @@ jobs:
           Version:        %{chimeraversion}
           Release:        1%{?dist}
           Summary:        ChimeraCraft desktop media encoder
-          License:        LicenseRef-Proprietary
+          License:        GPL-3.0-or-later
           BuildArch:      %{chimerarch}
           Requires:       libX11 libXcursor libXrandr libXi libxkbcommon libwayland-client mesa-libGL mesa-libEGL
           Recommends:     ffmpeg
@@ -234,6 +237,8 @@ jobs:
           chmod 0755 %{buildroot}/usr/bin/chimeracraft
           cp %{srcdir}/ChimeraCraft-Manual.pdf %{buildroot}/usr/share/doc/chimeracraft/
           cp %{srcdir}/README.md %{buildroot}/usr/share/doc/chimeracraft/
+          mkdir -p %{buildroot}/usr/share/licenses/chimeracraft
+          cp %{srcdir}/LICENSE %{buildroot}/usr/share/licenses/chimeracraft/LICENSE
           cp %{srcdir}/chimeracraft.desktop %{buildroot}/usr/share/applications/
           cp %{srcdir}/chimeracraft.png %{buildroot}/usr/share/icons/hicolor/512x512/apps/
 
@@ -241,6 +246,7 @@ jobs:
           /usr/bin/chimeracraft
           /usr/share/doc/chimeracraft/ChimeraCraft-Manual.pdf
           /usr/share/doc/chimeracraft/README.md
+          /usr/share/licenses/chimeracraft/LICENSE
           /usr/share/applications/chimeracraft.desktop
           /usr/share/icons/hicolor/512x512/apps/chimeracraft.png
 

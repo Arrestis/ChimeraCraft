@@ -100,8 +100,8 @@ Run it with `--screenshot <file.png>` to save a picture of the window and exit.
 
 On Windows you can also build an `.msi` installer with the [WiX
 Toolset](https://wixtoolset.org/) v5 (`dotnet tool install --global wix`):
-point `BinDir` at a folder holding `ChimeraCraft.exe`, the manual PDF
-and `README.txt`, then
+point `BinDir` at a folder holding `ChimeraCraft.exe`, the manual PDF,
+`README.txt` and `LICENSE.txt` (a copy of `LICENSE`), then
 `wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.5.0 -d BinDir=<folder> -o ChimeraCraft.msi`
 (`-arch x86` / `-arch arm64` for the other Windows builds). The release
 workflow builds all three `.msi` files automatically.
@@ -117,3 +117,18 @@ sudo apt install libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
 Pushing a tag such as `v0.1.0` (or running the "Release ChimeraCraft"
 workflow manually) builds every platform version and publishes them as a
 GitHub release.
+
+## License
+
+ChimeraCraft is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version.
+
+ChimeraCraft is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for
+more details.
+
+The full licence text is in [`LICENSE`](LICENSE) (GPL-3.0-or-later) and is
+included in every download.
