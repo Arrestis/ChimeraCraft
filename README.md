@@ -102,7 +102,7 @@ On Windows you can also build an `.msi` installer with the [WiX
 Toolset](https://wixtoolset.org/) v5 (`dotnet tool install --global wix`):
 point `BinDir` at a folder holding `ChimeraCraft.exe`, the manual PDF,
 `README.txt` and `LICENSE.txt` (a copy of `LICENSE`), then
-`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.5.0 -d BinDir=<folder> -o ChimeraCraft.msi`
+`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.5.1 -d BinDir=<folder> -o ChimeraCraft.msi`
 (`-arch x86` / `-arch arm64` for the other Windows builds). The release
 workflow builds all three `.msi` files automatically.
 
