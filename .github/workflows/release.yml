@@ -1,10 +1,12 @@
 name: Release ChimeraCraft
 
 # Publishes downloadable builds of ChimeraCraft for every desktop platform:
-#   Windows 11 64-bit (x86-64 and ARM64)
-#   macOS (Apple silicon and Intel)
-#   Linux (x86-64 and ARM64) - one build per chip type that runs across
-#   mainstream distros (Ubuntu, Debian, Fedora, Arch, ...)
+#   Windows: 64-bit (x86-64), 32-bit (x86) and ARM64
+#   macOS: Apple silicon and Intel
+#   Linux (x86-64 and ARM64): a portable build that runs across mainstream
+#   distros (Ubuntu, Debian, Fedora, Arch, ...) plus installable packages
+#   for the two big distro families - .deb (Debian/Ubuntu family) and
+#   .rpm (Fedora/RHEL family).
 #
 # Run it by pushing a version tag (e.g. v0.1.0) or manually from the
 # Actions tab ("Run workflow") and typing the tag to create.
@@ -18,7 +20,7 @@ on:
       tag:
         description: "Release tag to create, e.g. v0.1.0"
         required: true
-        default: "v0.1.0"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -31,6 +33,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - label: windows-x86
+            os: windows-latest
+            target: i686-pc-windows-msvc
+            bin_name: chimeracraft.exe
+            out_name: ChimeraCraft.exe
+            package: zip
+            native: false
           - label: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -66,6 +75,8 @@ jobs:
             out_name: ChimeraCraft
             package: tar.gz
             native: true
+            deb_arch: amd64
+            rpm_arch: x86_64
           - label: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
@@ -73,6 +84,8 @@ jobs:
             out_name: ChimeraCraft
             package: tar.gz
             native: true
+            deb_arch: arm64
+            rpm_arch: aarch64
     steps:
       - name: Check out the code
         uses: actions/checkout@v4
@@ -92,6 +105,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             pkg-config \
+            rpm \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxkbcommon-dev libwayland-dev \
             libgl1-mesa-dev libegl1-mesa-dev
@@ -130,6 +144,96 @@ jobs:
           Compress-Archive -Path "dist/ChimeraCraft-$env:VERSION-${{ matrix.label }}" `
             -DestinationPath "dist/ChimeraCraft-$env:VERSION-${{ matrix.label }}.zip"
 
+      - name: Pack the Linux installer packages (.deb and .rpm)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          VER="${VERSION#v}"
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          # Shared files for the installer packages.
+          mkdir -p dist/pkgroot/usr/bin \
+            dist/pkgroot/usr/share/doc/chimeracraft \
+            dist/pkgroot/usr/share/applications \
+            dist/pkgroot/usr/share/icons/hicolor/512x512/apps \
+            dist/rpmsrc
+          cp "$BIN" dist/pkgroot/usr/bin/chimeracraft
+          chmod 0755 dist/pkgroot/usr/bin/chimeracraft
+          cp docs/ChimeraCraft-Manual.pdf dist/pkgroot/usr/share/doc/chimeracraft/
+          cp README.md dist/pkgroot/usr/share/doc/chimeracraft/README.md
+          cp packaging/linux/chimeracraft.desktop dist/pkgroot/usr/share/applications/
+          cp packaging/linux/chimeracraft.png dist/pkgroot/usr/share/icons/hicolor/512x512/apps/
+          cp "$BIN" dist/rpmsrc/chimeracraft
+          cp docs/ChimeraCraft-Manual.pdf dist/rpmsrc/
+          cp README.md dist/rpmsrc/
+          cp packaging/linux/chimeracraft.desktop dist/rpmsrc/
+          cp packaging/linux/chimeracraft.png dist/rpmsrc/
+          # Debian family (.deb): Debian, Ubuntu, Mint, Pop!_OS, Pi OS.
+          mkdir -p dist/pkgroot/DEBIAN
+          cat > dist/pkgroot/DEBIAN/control <<EOF
+          Package: chimeracraft
+          Version: $VER
+          Section: graphics
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Maintainer: ChimeraCraft
+          Depends: libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libwayland-client0, libgl1, libegl1
+          Recommends: ffmpeg
+          Description: ChimeraCraft media encoder
+           Convert audio and video between formats using a queue, presets
+           and watch folders. Install ffmpeg for real conversions.
+          EOF
+          dpkg-deb --root-owner-group --build dist/pkgroot \
+            "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.deb"
+          # Fedora/RHEL family (.rpm): Fedora, RHEL, Rocky, AlmaLinux.
+          mkdir -p "$PWD/rpmbuild/BUILD" "$PWD/rpmbuild/RPMS" \
+            "$PWD/rpmbuild/SOURCES" "$PWD/rpmbuild/SPECS" "$PWD/rpmbuild/SRPMS"
+          cat > "$PWD/rpmbuild/SPECS/chimeracraft.spec" <<'SPEC'
+          Name:           chimeracraft
+          Version:        %{chimeraversion}
+          Release:        1%{?dist}
+          Summary:        ChimeraCraft desktop media encoder
+          License:        LicenseRef-Proprietary
+          BuildArch:      %{chimerarch}
+          Requires:       libX11 libXcursor libXrandr libXi libxkbcommon libwayland-client mesa-libGL mesa-libEGL
+          Recommends:     ffmpeg
+
+          %description
+          ChimeraCraft converts audio and video between formats using a
+          queue, presets and watch folders. Install ffmpeg for real
+          conversions.
+
+          %install
+          rm -rf %{buildroot}
+          mkdir -p %{buildroot}/usr/bin \
+            %{buildroot}/usr/share/doc/chimeracraft \
+            %{buildroot}/usr/share/applications \
+            %{buildroot}/usr/share/icons/hicolor/512x512/apps
+          cp %{srcdir}/chimeracraft %{buildroot}/usr/bin/chimeracraft
+          chmod 0755 %{buildroot}/usr/bin/chimeracraft
+          cp %{srcdir}/ChimeraCraft-Manual.pdf %{buildroot}/usr/share/doc/chimeracraft/
+          cp %{srcdir}/README.md %{buildroot}/usr/share/doc/chimeracraft/
+          cp %{srcdir}/chimeracraft.desktop %{buildroot}/usr/share/applications/
+          cp %{srcdir}/chimeracraft.png %{buildroot}/usr/share/icons/hicolor/512x512/apps/
+
+          %files
+          /usr/bin/chimeracraft
+          /usr/share/doc/chimeracraft/ChimeraCraft-Manual.pdf
+          /usr/share/doc/chimeracraft/README.md
+          /usr/share/applications/chimeracraft.desktop
+          /usr/share/icons/hicolor/512x512/apps/chimeracraft.png
+
+          %changelog
+          * Tue Dec 08 2026 ChimeraCraft <chimeracraft@localhost> - 0.4.0-1
+          SPEC
+          rpmbuild -bb \
+            --define "_topdir $PWD/rpmbuild" \
+            --define "chimeraversion $VER" \
+            --define "chimerarch ${{ matrix.rpm_arch }}" \
+            --define "srcdir $PWD/dist/rpmsrc" \
+            "$PWD/rpmbuild/SPECS/chimeracraft.spec"
+          cp "$PWD"/rpmbuild/RPMS/${{ matrix.rpm_arch }}/chimeracraft-*.rpm \
+            "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.rpm"
+
       - name: Save the download
         uses: actions/upload-artifact@v4
         with:
@@ -137,6 +241,8 @@ jobs:
           path: |
             dist/*.zip
             dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
           if-no-files-found: error
           retention-days: 30
 
@@ -174,11 +280,16 @@ jobs:
           | Download | For |
           |---|---|
           | `ChimeraCraft-<version>-windows-x64.zip` | Windows 11 / 10, 64-bit (Intel/AMD) |
+          | `ChimeraCraft-<version>-windows-x86.zip` | Windows, 32-bit (also runs on 64-bit Windows) |
           | `ChimeraCraft-<version>-windows-arm64.zip` | Windows 11, ARM (Snapdragon/Copilot+ PCs) |
           | `ChimeraCraft-<version>-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1-M4) |
           | `ChimeraCraft-<version>-macos-intel.tar.gz` | macOS on Intel Macs |
-          | `ChimeraCraft-<version>-linux-x64.tar.gz` | Linux 64-bit (Ubuntu, Debian, Fedora, Arch, ...) |
-          | `ChimeraCraft-<version>-linux-arm64.tar.gz` | Linux ARM64 (Raspberry Pi 5, ARM laptops/servers) |
+          | `ChimeraCraft-<version>-linux-x64.tar.gz` | Linux 64-bit, portable - any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, ...) |
+          | `ChimeraCraft-<version>-linux-arm64.tar.gz` | Linux ARM64, portable (Raspberry Pi 5, ARM laptops/servers) |
+          | `ChimeraCraft-<version>-linux-x64.deb` / `-linux-arm64.deb` | Linux installer package for the Debian family (Debian, Ubuntu, Mint, Pop!_OS, Raspberry Pi OS) |
+          | `ChimeraCraft-<version>-linux-x64.rpm` / `-linux-arm64.rpm` | Linux installer package for the Fedora family (Fedora, RHEL, Rocky, AlmaLinux) |
+
+          Linux distros without a .deb/.rpm package (Arch, Manjaro, openSUSE, etc.) use the portable .tar.gz build - unpack it and run ChimeraCraft, then install ffmpeg with your distro's package manager. Builds are made for Windows 10/11, recent macOS and current Linux distros; very old systems (Windows 7/8, pre-Catalina macOS) are not guaranteed - the 32-bit Windows build is the best bet for older 32-bit PCs.
 
           Unzip/extract, then run `ChimeraCraft` (Windows: `ChimeraCraft.exe`).
 
@@ -186,7 +297,7 @@ jobs:
           automatically once it is installed:
           - Windows: `winget install Gyan.FFmpeg`
           - macOS: `brew install ffmpeg`
-          - Linux: `sudo apt install ffmpeg` (Debian/Ubuntu) or your distro's ffmpeg package
+          - Linux: `sudo apt install ffmpeg` (Debian/Ubuntu), `sudo dnf install ffmpeg` (Fedora/RHEL), `sudo pacman -S ffmpeg` (Arch/Manjaro) or `sudo zypper install ffmpeg` (openSUSE)
 
           macOS: the app is not notarised, so right-click it (or first run) and
           choose **Open** to allow it. `SHA256SUMS.txt` lists checksums for every file.

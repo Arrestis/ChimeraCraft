@@ -20,7 +20,7 @@ from reportlab.platypus import (
 )
 from reportlab.platypus.flowables import HRFlowable
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "ChimeraCraft-Manual.pdf")
 SHOT = os.path.join(HERE, "images", "main-window.png")
@@ -248,7 +248,8 @@ def story(toc_entries):
     st.append(Spacer(1, 26))
     st.append(Paragraph("Version %s" % VERSION, S["cover_small"]))
     st.append(Paragraph(
-        "For Windows, macOS and Linux", S["cover_small"]))
+        "For Windows (32-bit and 64-bit), macOS (Intel and Apple silicon) "
+        "and Linux (all major distros)", S["cover_small"]))
     st.append(NextPageTemplate("body"))
     st.append(PageBreak())
 
@@ -340,11 +341,64 @@ def story(toc_entries):
         "Unzip the download for your system, then start the program: "
         "<b>ChimeraCraft.exe</b> on Windows, <b>ChimeraCraft</b> on macOS and "
         "Linux. On macOS the app is not notarised: right-click it and choose "
-        "<b>Open</b> the first time."))
+        "<b>Open</b> the first time. If you use one of the Linux installer "
+        "packages (.deb or .rpm), ChimeraCraft instead appears in your "
+        "applications menu after installing, like any other program."))
     st.append(p(
         "A short splash animation shows the ChimeraCraft emblem while the "
         "program loads; click anywhere (or press a key) to skip it. The main "
         "window then appears."))
+    st.append(h2("Which download should I pick?"))
+    st.append(p(
+        "Every release offers a build for each kind of computer. Pick the row "
+        "that matches yours - the filenames all start with "
+        "<b>ChimeraCraft-&lt;version&gt;</b>:"))
+    st.append(table([
+        ["Your computer", "Download", "Runs on"],
+        ["Windows, 64-bit (most PCs today)",
+         "windows-x64.zip",
+         "Windows 11 and 10, 64-bit, Intel or AMD processor."],
+        ["Windows, 32-bit",
+         "windows-x86.zip",
+         "Older 32-bit Windows, and any 64-bit Windows too. When in "
+         "doubt on an older PC, this is the safe choice."],
+        ["Windows on ARM (Copilot+ PCs, Snapdragon laptops)",
+         "windows-arm64.zip",
+         "Windows 11 on an ARM processor."],
+        ["Mac with Apple silicon (M1, M2, M3, M4)",
+         "macos-apple-silicon.tar.gz",
+         "macOS on Apple silicon."],
+        ["Mac with an Intel processor",
+         "macos-intel.tar.gz",
+         "macOS on Intel Macs."],
+        ["Linux, any distribution (portable)",
+         "linux-x64.tar.gz or linux-arm64.tar.gz",
+         "No installation needed: unpack and run. Works on Ubuntu, "
+         "Debian, Fedora, Arch, Mint, Pop!_OS and other mainstream "
+         "distros - pick x64 for a normal PC, arm64 for a Raspberry "
+         "Pi 5 or ARM laptop/server."],
+        ["Linux, Debian family (installable .deb package)",
+         "linux-x64.deb or linux-arm64.deb",
+         "Debian, Ubuntu, Linux Mint, Pop!_OS, Raspberry Pi OS."],
+        ["Linux, Fedora family (installable .rpm package)",
+         "linux-x64.rpm or linux-arm64.rpm",
+         "Fedora, RHEL, Rocky Linux, AlmaLinux, CentOS Stream."],
+    ], [44 * mm, 43 * mm, PAGE_W - 2 * MARGIN - 87 * mm]))
+    st.append(Spacer(1, 4))
+    st.append(p(
+        "Not sure which chip you have? On Windows open <b>Settings &gt; "
+        "System &gt; About</b> and look at <b>System type</b>. On a Mac "
+        "choose <b>About This Mac</b> from the Apple menu - it names the "
+        "chip. On Linux type <b>uname -m</b> in a terminal: "
+        "<b>x86_64</b> means the x64 build and <b>aarch64</b> means the "
+        "arm64 build."))
+    st.append(callout(
+        "Older systems",
+        "The builds are made for Windows 10 and 11, recent macOS versions "
+        "and current Linux distros. Very old systems (Windows 7 or 8, or a "
+        "Mac from before Catalina) are not guaranteed to run the program - "
+        "the 32-bit Windows build gives the best chance on an older 32-bit "
+        "PC."))
     st.append(h2("Installing ffmpeg (recommended)"))
     st.append(p(
         "ffmpeg is the free engine that does the actual encoding. ChimeraCraft "
@@ -353,8 +407,14 @@ def story(toc_entries):
         ["System", "How to install ffmpeg"],
         ["Windows 10 / 11", "Open a terminal and run: winget install Gyan.FFmpeg"],
         ["macOS", "brew install ffmpeg"],
-        ["Linux", "sudo apt install ffmpeg (Debian/Ubuntu), or your "
-         "distribution's ffmpeg package"],
+        ["Linux (Debian / Ubuntu family)",
+         "sudo apt install ffmpeg"],
+        ["Linux (Fedora / RHEL family)",
+         "sudo dnf install ffmpeg"],
+        ["Linux (Arch family)",
+         "sudo pacman -S ffmpeg (Arch, Manjaro, EndeavourOS)"],
+        ["Linux (openSUSE)",
+         "sudo zypper install ffmpeg"],
     ], [32 * mm, PAGE_W - 2 * MARGIN - 32 * mm]))
     st.append(Spacer(1, 6))
     st.append(callout(
@@ -721,6 +781,15 @@ def story(toc_entries):
     st.append(p(
         "That is on purpose: the panels are drawn at 70% opacity so your "
         "desktop shows gently behind them. Text and borders stay solid."))
+    st.append(h2("Nothing happens when I start the program"))
+    st.append(p(
+        "You most likely picked a build for a different kind of computer. "
+        "Download the matching one from the table in <b>Getting started</b> "
+        "above: on Windows the <b>windows-x86</b> (32-bit) build runs on "
+        "almost any Windows PC, while the <b>windows-x64</b> build needs a "
+        "64-bit Windows. On a Mac, Apple-silicon and Intel builds are not "
+        "interchangeable. On Linux, use <b>uname -m</b> to check whether "
+        "you need the x64 or the arm64 build."))
     st.append(h2("Where can I find the manual again?"))
     st.append(p(
         "It ships with the program as <b>ChimeraCraft-Manual.pdf</b> in the "

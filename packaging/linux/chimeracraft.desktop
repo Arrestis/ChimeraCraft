@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ChimeraCraft
+GenericName=Media Encoder
+Comment=Convert audio and video with a queue, presets and watch folders
+Exec=chimeracraft
+Icon=chimeracraft
+Terminal=false
+Categories=AudioVideo;Video;Audio;
+Keywords=encoder;transcode;video;audio;ffmpeg;
+StartupWMClass=chimeracraft

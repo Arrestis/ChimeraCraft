@@ -34,7 +34,9 @@ app finds automatically when installed (it is not bundled):
 
 - Windows: `winget install Gyan.FFmpeg`
 - macOS: `brew install ffmpeg`
-- Linux: `sudo apt install ffmpeg` (or your distro's ffmpeg package)
+- Linux: `sudo apt install ffmpeg` (Debian/Ubuntu), `sudo dnf install
+  ffmpeg` (Fedora/RHEL), `sudo pacman -S ffmpeg` (Arch/Manjaro), or
+  `sudo zypper install ffmpeg` (openSUSE)
 
 Without ffmpeg the app still runs in a clearly labelled preview mode.
 
@@ -48,14 +50,32 @@ Muxer and Blu-ray authoring. Rebuild it with `python docs/build_manual.py`
 
 ## Downloads
 
-Ready-made builds for Windows 11 (64-bit x86 and ARM), macOS (Apple silicon
-and Intel) and Linux (x86-64 and ARM64) are on the
+Ready-made builds for every platform are on the
 [Releases page](https://github.com/Arrestis/ChimeraCraft/releases). New
 versions are built automatically for every platform — see
 `.github/workflows/release.yml`.
 
+| Download | For |
+|---|---|
+| `…-windows-x64.zip` | Windows 11 / 10, 64-bit (Intel/AMD) |
+| `…-windows-x86.zip` | Windows, 32-bit (also runs on 64-bit Windows) |
+| `…-windows-arm64.zip` | Windows 11 on ARM (Snapdragon/Copilot+ PCs) |
+| `…-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1–M4) |
+| `…-macos-intel.tar.gz` | macOS on Intel Macs |
+| `…-linux-x64.tar.gz` / `…-linux-arm64.tar.gz` | Linux portable build — unpack and run, on any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, …) |
+| `…-linux-x64.deb` / `…-linux-arm64.deb` | Linux installer package for the Debian family (Debian, Ubuntu, Mint, Pop!_OS, Raspberry Pi OS) |
+| `…-linux-x64.rpm` / `…-linux-arm64.rpm` | Linux installer package for the Fedora family (Fedora, RHEL, Rocky, AlmaLinux) |
+
+Linux distros without a `.deb`/`.rpm` package (Arch, Manjaro, openSUSE, …)
+use the portable `.tar.gz` build. Builds are made for Windows 10/11, recent
+macOS and current Linux distros; very old systems (Windows 7/8, pre-Catalina
+macOS) are not guaranteed — the 32-bit Windows build is the best bet for
+older 32-bit PCs. The PDF manual (`docs/ChimeraCraft-Manual.pdf`, included
+in every download) has a "Which download should I pick?" table.
+
 Unzip/extract the download for your system and run `ChimeraCraft`
-(Windows: `ChimeraCraft.exe`). On macOS the app is not notarised: right-click
+(Windows: `ChimeraCraft.exe`); the `.deb`/`.rpm` packages install it into
+your applications menu instead. On macOS the app is not notarised: right-click
 it and choose **Open** the first time.
 
 ## Building from source
