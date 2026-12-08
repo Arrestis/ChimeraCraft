@@ -6642,6 +6642,7 @@ fn main() -> eframe::Result<()> {
     native_options.viewport = viewport;
     #[cfg(target_os = "macos")]
     if screenshot_mode {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
         native_options.event_loop_builder = Some(Box::new(|builder| {
             builder.with_activate_ignoring_other_apps(false);
         }));

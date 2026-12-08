@@ -8,6 +8,11 @@ description = "ChimeraCraft — a desktop media encoder: queue, presets and watc
 [profile.release]
 strip = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same winit eframe 0.27 builds on; needed for the macOS screenshot-mode
+# event-loop tweak in main() (EventLoopBuilderExtMacOS).
+winit = "0.29"
+
 [dependencies]
 eframe = "0.27.2"
 egui = "0.27.2"
