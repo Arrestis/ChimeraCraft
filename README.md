@@ -9,6 +9,12 @@ preset, set the output, and press start.
 - Export settings for format, frame size, quality/bitrate and audio
   (codec, channels, sample rate) — including Dolby Atmos layouts
 - Watch folders that encode new files automatically
+- Interface language: click the mouth icon in the top-right of the menu bar
+  and pick from every ISO 639-1 language (184) in the drop-down — type to
+  search the list. The menus, panels, headers and status words switch to
+  the chosen language (full word lists for the most common languages;
+  rarer languages fall back to English words). Your choice is remembered
+  next time you open the program.
 - Splitter/muxer: split by stream copy, join numbered parts, combine
   separate video+sound files, and demux individual tracks
 - Path mapping rules that relink moved source/output folders

@@ -606,6 +606,7 @@ pub fn show(
         .default_width(860.0)
         .default_height(680.0)
         .min_width(680.0)
+        .min_height(420.0)
         .show(ctx, |ui| {
             // header
             ui.horizontal(|ui| {

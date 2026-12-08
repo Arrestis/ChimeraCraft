@@ -911,14 +911,31 @@ impl BdProject {
         track.bitrate_kbps = s.audio_bitrate_kbps;
         track.label = "Main audio".into();
         p.audio = vec![track];
-        p.output.output_dir = std::path::Path::new(&s.output)
-            .parent()
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-        p.output.base_name = std::path::Path::new(&s.output)
-            .file_stem()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_else(|| "movie".into());
+        // Split output into directory + file stem by hand, not with
+        // std::path::Path: a Windows path (D:\out\movie.m2ts) must parse the
+        // same way on macOS/Linux, where '\' is just a character and Path
+        // treats the whole string as one file name.
+        let out_norm = s.output.replace('/', "\\");
+        match out_norm.rfind('\\') {
+            Some(sep) => {
+                p.output.output_dir = out_norm[..sep].to_string();
+                let file = &out_norm[sep + 1..];
+                p.output.base_name = file
+                    .rsplit('.')
+                    .nth(1)
+                    .unwrap_or(file)
+                    .to_string();
+            }
+            None => {
+                p.output.output_dir = String::new();
+                let file = out_norm.as_str();
+                p.output.base_name = file
+                    .rsplit('.')
+                    .nth(1)
+                    .unwrap_or(file)
+                    .to_string();
+            }
+        }
         p.output.write_meta = s.authoring_export.to_lowercase().contains("disc")
             || s.authoring_export.to_lowercase().contains("encore");
         p

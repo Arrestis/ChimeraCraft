@@ -20,7 +20,7 @@ from reportlab.platypus import (
 )
 from reportlab.platypus.flowables import HRFlowable
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "ChimeraCraft-Manual.pdf")
 SHOT = os.path.join(HERE, "images", "main-window.png")

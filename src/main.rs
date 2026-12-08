@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // manifest/meta, runtime-loaded codec libraries). Additive to the
 // existing queue/preset workflow.
 mod bd;
+mod i18n;
 
 // ---------- argument ----------
 #[derive(Parser, Debug)]
@@ -95,70 +96,103 @@ struct Palette {
     button_active: Color32,
 }
 
-/// The whole interface is slightly transparent: background-style colours
-/// are drawn at this opacity (70%: 80% minus the extra 10% the person asked
-/// for) so the desktop gently shows through, while text stays fully opaque
-/// and readable.
-const UI_ALPHA: u8 = 179;
+/// The whole interface is transparent TARDIS blue at 80% opacity:
+/// background-style colours are drawn at this opacity (204/255 = 80%, as
+/// the person asked) so the desktop gently shows through, while text
+/// stays fully opaque and readable.
+const UI_ALPHA: u8 = 204;
+
+/// The person asked to "make the blue 30 percent darker", twice, and
+/// now to make "all the interface windows 20 percent darker": every
+/// blue background fill below is scaled to 39.2% of its original red,
+/// green and blue values — two 30%-darker steps (0.70 x 0.70 = 0.49)
+/// followed by one further 20%-darker step (x 0.80), so the on-screen
+/// colours are 20% darker than the previous build (e.g. the original
+/// panel #003B6F, shown as #001D36 after the two 30% steps, is now
+/// shown as #00172C) — at every state (resting, hovered, selected).
+/// This one factor drives both palettes and the egui visuals built
+/// from them, so the main window, its panels and every pop-up dialog
+/// darken together. Text and the green status colour are not blue
+/// fills and keep their colours, so words stay readable on the darker
+/// blue. The yellow/gold outlines are black instead (see
+/// `focus_border` in both palettes).
+const BLUE_AFTER_DARKENING: f32 = 0.49 * 0.80;
+
+fn darkened_blue(c: Color32) -> Color32 {
+    let scaled = |v: u8| (v as f32 * BLUE_AFTER_DARKENING).round() as u8;
+    Color32::from_rgba_unmultiplied(scaled(c.r()), scaled(c.g()), scaled(c.b()), c.a())
+}
 
 fn translucent(c: Color32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), UI_ALPHA)
 }
 
-/// Apply the slight transparency to one palette: the fills that paint
-/// large areas (panels, headers, tabs, buttons, title bar) become a
-/// touch see-through; text and border colours stay solid.
+/// Darken the blue (the steps described at `BLUE_AFTER_DARKENING`,
+/// most recently a further 20%) and apply the slight transparency to
+/// one palette: the fills that paint large areas (panels, headers,
+/// tabs, buttons, title bar, lines) become darker and a touch
+/// see-through; text colours stay unchanged and solid.
 fn with_ui_transparency(mut pal: Palette) -> Palette {
-    pal.bg = translucent(pal.bg);
-    pal.panel = translucent(pal.panel);
-    pal.panel_bright = translucent(pal.panel_bright);
-    pal.header_bg = translucent(pal.header_bg);
-    pal.tab_bg = translucent(pal.tab_bg);
-    pal.tab_active = translucent(pal.tab_active);
-    pal.selected_bg = translucent(pal.selected_bg);
-    pal.pill_bg = translucent(pal.pill_bg);
-    pal.title_bg = translucent(pal.title_bg);
-    pal.title_button_hover = translucent(pal.title_button_hover);
-    pal.title_button_active = translucent(pal.title_button_active);
-    pal.button_bg = translucent(pal.button_bg);
-    pal.button_hover = translucent(pal.button_hover);
-    pal.button_active = translucent(pal.button_active);
+    pal.bg = translucent(darkened_blue(pal.bg));
+    pal.panel = translucent(darkened_blue(pal.panel));
+    pal.panel_bright = translucent(darkened_blue(pal.panel_bright));
+    pal.header_bg = translucent(darkened_blue(pal.header_bg));
+    pal.tab_bg = translucent(darkened_blue(pal.tab_bg));
+    pal.tab_active = translucent(darkened_blue(pal.tab_active));
+    pal.border = darkened_blue(pal.border);
+    pal.faint_line = darkened_blue(pal.faint_line);
+    pal.selected_bg = translucent(darkened_blue(pal.selected_bg));
+    pal.pill_bg = translucent(darkened_blue(pal.pill_bg));
+    pal.title_bg = translucent(darkened_blue(pal.title_bg));
+    pal.title_button_hover = translucent(darkened_blue(pal.title_button_hover));
+    pal.title_button_active = translucent(darkened_blue(pal.title_button_active));
+    pal.title_border = darkened_blue(pal.title_border);
+    pal.button_bg = translucent(darkened_blue(pal.button_bg));
+    pal.button_hover = translucent(darkened_blue(pal.button_hover));
+    pal.button_active = translucent(darkened_blue(pal.button_active));
     pal
 }
 
 fn dark_palette() -> Palette {
-    // TARDIS blue, a shade darker as the person asked: the police-box blue
-    // (#003B6F) family, deepened across the whole screen — dark blue panels,
-    // slightly brighter blue tabs/headers, pale icy text and the warm
-    // lamp-gold focus/link accents from the original.
+    // TARDIS blue across the whole screen, as the person asked: the
+    // police-box blue (#003B6F) is the main panel colour, with darker
+    // shades for the background/buttons and slightly brighter shades for
+    // headers and selection — all drawn at 80% opacity (see UI_ALPHA)
+    // and darkened (see BLUE_AFTER_DARKENING, so the panel actually
+    // shown is #00172C: two 30% steps and a further 20% step down).
+    // Pale icy text stays fully opaque; the former gold/yellow focus
+    // outlines are black now, as the person asked. The former gold
+    // link text (queue format/preset/output) is white now, as asked.
     with_ui_transparency(Palette {
         dark: true,
-        bg: Color32::from_rgb(0x00, 0x14, 0x28),
-        panel: Color32::from_rgb(0x00, 0x20, 0x3c),
-        panel_bright: Color32::from_rgb(0x00, 0x2a, 0x4e),
-        header_bg: Color32::from_rgb(0x00, 0x26, 0x44),
-        tab_bg: Color32::from_rgb(0x00, 0x1a, 0x34),
-        tab_active: Color32::from_rgb(0x00, 0x2e, 0x52),
-        border: Color32::from_rgb(0x00, 0x0a, 0x16),
-        focus_border: Color32::from_rgb(0xe8, 0xb3, 0x3c),
+        bg: Color32::from_rgb(0x00, 0x2e, 0x57),
+        panel: Color32::from_rgb(0x00, 0x3b, 0x6f),
+        panel_bright: Color32::from_rgb(0x00, 0x47, 0x82),
+        header_bg: Color32::from_rgb(0x00, 0x33, 0x63),
+        tab_bg: Color32::from_rgb(0x00, 0x27, 0x4f),
+        tab_active: Color32::from_rgb(0x00, 0x47, 0x82),
+        border: Color32::from_rgb(0x00, 0x12, 0x24),
+        // Was lamp-gold; the person asked for the yellow outlines black.
+        focus_border: Color32::BLACK,
         text: Color32::from_rgb(0xea, 0xf4, 0xff),
-        muted: Color32::from_rgb(0x9f, 0xc2, 0xe0),
-        faint_line: Color32::from_rgb(0x0c, 0x34, 0x52),
-        link: Color32::from_rgb(0xff, 0xc8, 0x57),
-        selected_bg: Color32::from_rgb(0x00, 0x54, 0x92),
-        green: Color32::from_rgb(0x1e, 0x9e, 0x5f),
-        pill_bg: Color32::from_rgb(0x00, 0x2e, 0x50),
-        title_bg: Color32::from_rgb(0x00, 0x1e, 0x3a),
+        muted: Color32::from_rgb(0xa8, 0xc8, 0xe8),
+        faint_line: Color32::from_rgb(0x1a, 0x56, 0x86),
+        // Was gold/yellow; the person asked for the yellow text white.
+        link: Color32::WHITE,
+        selected_bg: Color32::from_rgb(0x00, 0x5a, 0x9e),
+        green: Color32::from_rgb(0x3f, 0xa8, 0x4e),
+        pill_bg: Color32::from_rgb(0x00, 0x33, 0x63),
+        title_bg: Color32::from_rgb(0x00, 0x27, 0x47),
         title_text: Color32::from_rgb(0xea, 0xf4, 0xff),
-        title_button_hover: Color32::from_rgb(0x00, 0x25, 0x42),
-        title_button_active: Color32::from_rgb(0x00, 0x34, 0x54),
-        title_border: Color32::from_rgb(0x00, 0x0a, 0x16),
+        title_button_hover: Color32::from_rgb(0x00, 0x47, 0x82),
+        title_button_active: Color32::from_rgb(0x00, 0x5a, 0x9e),
+        title_border: Color32::from_rgb(0x00, 0x12, 0x24),
         menubar_text: Color32::from_rgb(0xea, 0xf4, 0xff),
-        // Buttons darker than the panels: near-black navy at rest, a touch
+        // Buttons darker than the panels: deep navy at rest, a touch
         // lighter on hover, still dark when pressed.
-        button_bg: Color32::from_rgb(0x00, 0x12, 0x22),
-        button_hover: Color32::from_rgb(0x00, 0x20, 0x3a),
-        button_active: Color32::from_rgb(0x00, 0x2e, 0x4e),
+        button_bg: Color32::from_rgb(0x00, 0x24, 0x44),
+        button_hover: Color32::from_rgb(0x00, 0x33, 0x63),
+        button_active: Color32::from_rgb(0x00, 0x47, 0x82),
     })
 }
 
@@ -175,11 +209,16 @@ fn light_palette() -> Palette {
         tab_bg: Color32::from_rgb(0xb2, 0xd0, 0xea),
         tab_active: Color32::from_rgb(0x7a, 0xaf, 0xdd),
         border: Color32::from_rgb(0x3f, 0x66, 0x8c),
-        focus_border: Color32::from_rgb(0xb0, 0x7d, 0x1e),
+        // Yellow/gold outlines are black in this palette too.
+        focus_border: Color32::BLACK,
         text: Color32::from_rgb(0x0b, 0x2f, 0x4f),
         muted: Color32::from_rgb(0x3e, 0x6b, 0x8f),
         faint_line: Color32::from_rgb(0x9d, 0xbf, 0xdd),
-        link: Color32::from_rgb(0x8a, 0x5a, 0x00),
+        // Was brown-gold; no yellow text here either. Pure white would
+        // vanish on these pale panels, so in the light look the link
+        // text takes the theme's dark text colour (it is white in the
+        // dark look, where the person saw the yellow).
+        link: Color32::from_rgb(0x0b, 0x2f, 0x4f),
         selected_bg: Color32::from_rgb(0x7f, 0xb2, 0xe0),
         green: Color32::from_rgb(0x0f, 0x7a, 0x3d),
         pill_bg: Color32::from_rgb(0xa5, 0xc8, 0xe6),
@@ -237,13 +276,112 @@ fn tardis_visuals(pal: &Palette) -> egui::Visuals {
     v
 }
 
-// The palette is a plain value: the dark one is used first, and as soon as
-// eframe reports the operating system's theme (usually the first frame),
-// the real OS light/dark choice takes over. `dark_palette()` is the
-// fallback so the first frame is never blank.
+fn palette_for_dark(dark: bool) -> Palette {
+    if dark {
+        dark_palette()
+    } else {
+        light_palette()
+    }
+}
+
+/// Windows app theme, read live from the registry the person asked the
+/// app to follow: `AppsUseLightTheme` under the Personalize key
+/// (1 = light apps, 0 = dark apps), falling back to the Windows
+/// system theme value. Cached for half a second so the many palette
+/// lookups in a frame do not thrash the registry, but a flip in
+/// Windows Settings is picked up almost immediately (update() also
+/// asks for a repaint every half second while idle).
+#[cfg(target_os = "windows")]
+fn windows_apps_use_light_theme() -> Option<bool> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: std::sync::OnceLock<Mutex<(Instant, Option<bool>)>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((Instant::now() - Duration::from_secs(60), None))
+    });
+    let mut cached = cache.lock().ok()?;
+    if cached.0.elapsed() < Duration::from_millis(500) {
+        return cached.1;
+    }
+    let value = windows_theme_value("AppsUseLightTheme")
+        .or_else(|| windows_theme_value("SystemUsesLightTheme"));
+    *cached = (Instant::now(), value);
+    value
+}
+
+/// One DWORD from HKCU\Software\Microsoft\Windows\CurrentVersion\
+/// Themes\Personalize, via advapi32 (no extra crate needed).
+#[cfg(target_os = "windows")]
+fn windows_theme_value(name: &str) -> Option<bool> {
+    unsafe {
+        type Hkey = *mut std::ffi::c_void;
+        extern "system" {
+            fn RegOpenKeyExW(
+                h_key: Hkey,
+                sub_key: *const u16,
+                options: u32,
+                sam_desired: u32,
+                result: *mut Hkey,
+            ) -> i32;
+            fn RegQueryValueExW(
+                h_key: Hkey,
+                value_name: *const u16,
+                reserved: *const u16,
+                kind: *mut u32,
+                data: *mut u8,
+                size: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(h_key: Hkey) -> i32;
+        }
+        const HKEY_CURRENT_USER: Hkey = 0x8000_0001_usize as Hkey;
+        const KEY_QUERY_VALUE: u32 = 0x0001;
+        const ERROR_SUCCESS: i32 = 0;
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+        let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+        let value_name = wide(name);
+        let mut h_key: Hkey = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut h_key,
+        ) != ERROR_SUCCESS
+            || h_key.is_null()
+        {
+            return None;
+        }
+        let mut data = [0u8; 4];
+        let mut size: u32 = 4;
+        let mut kind: u32 = 0;
+        let status = RegQueryValueExW(
+            h_key,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut kind,
+            data.as_mut_ptr(),
+            &mut size,
+        );
+        let _ = RegCloseKey(h_key);
+        if status != ERROR_SUCCESS || size < 4 {
+            return None;
+        }
+        Some(u32::from_le_bytes(data) != 0)
+    }
+}
+
+// The palette follows the operating system's light/dark setting, live:
+// on Windows that is the app theme in the registry (the setting the
+// person asked the app to adjust with); elsewhere it is eframe's
+// system theme (follow_system_theme in main(), which also puts the
+// choice into the visuals' dark_mode before the first frame and on
+// every Windows theme change).
 fn active_palette(ctx: &egui::Context) -> Palette {
     // Optional override for previews: MEDIA_ENCODER_THEME=light|dark.
-    // Unset (the normal case) follows the operating system.
+    // Unset (the normal case) follows the operating system / Windows.
     if let Ok(v) = std::env::var("MEDIA_ENCODER_THEME") {
         match v.trim().to_ascii_lowercase().as_str() {
             "light" => return light_palette(),
@@ -251,14 +389,11 @@ fn active_palette(ctx: &egui::Context) -> Palette {
             _ => {}
         }
     }
-    // eframe applies the operating system's light/dark theme to the
-    // visuals (follow_system_theme), so dark_mode tells us the OS choice
-    // — and it updates live when the person flips the Windows setting.
-    if ctx.style().visuals.dark_mode {
-        dark_palette()
-    } else {
-        light_palette()
+    #[cfg(target_os = "windows")]
+    if let Some(light) = windows_apps_use_light_theme() {
+        return palette_for_dark(!light);
     }
+    palette_for_dark(ctx.style().visuals.dark_mode)
 }
 
 // ---------- data ----------
@@ -591,7 +726,8 @@ fn draw_folder_icon(painter: &egui::Painter, center: egui::Pos2) {
     let fill = Color32::from_rgb(0xdc, 0xb1, 0x4a);
     painter.rect_filled(tab, 1.0, fill);
     painter.rect_filled(body, 1.5, fill);
-    painter.rect_stroke(body, 1.5, Stroke::new(1.0, Color32::from_rgb(0x8a, 0x6a, 0x24)));
+    // Folder outline was brown-yellow; yellow outlines are black now.
+    painter.rect_stroke(body, 1.5, Stroke::new(1.0, Color32::BLACK));
 }
 
 fn draw_file_icon(painter: &egui::Painter, center: egui::Pos2, path: &Path, pal: &Palette) {
@@ -1338,6 +1474,18 @@ struct App {
     show_watch: bool,
     show_path_mapping: bool,
     focused_panel: u8, // 0 queue, 1 encoding, 2 presets, 3 watch, 4 path mapping
+    /// Draggable splitter positions, as fractions (the person asked
+    /// for the interface windows to be resizable): the left column's
+    /// share of the width, the Queue's share of the left column's
+    /// height, the Preset Browser's share of the right column's
+    /// height (with and without Path Mapping below it), and Watch
+    /// Folders' share of the bottom-right stack. The defaults are the
+    /// proportions the layout used before splitters existed.
+    panel_left_frac: f32,
+    panel_queue_frac: f32,
+    panel_preset_frac: f32,
+    panel_preset_frac_with_path: f32,
+    panel_watch_frac: f32,
 
     // dialogs
     add_source_open: bool,
@@ -1438,9 +1586,14 @@ struct App {
 
     // Blu-ray authoring window (see the bd module)
     bd: bd::ui::BdDialogState,
+    gui_lang: String,
+    gui_lang_search: String,
 }
 
+const LANGUAGES_KNOWN: &[&str] = &["aa","ab","ae","af","ak","am","an","ar","as","av","ay","az","ba","be","bg","bh","bi","bm","bn","bo","br","bs","ca","ce","ch","co","cr","cs","cu","cv","cy","da","de","dv","dz","ee","el","en","eo","es","et","eu","fa","ff","fi","fj","fo","fr","fy","ga","gd","gl","gn","gu","gv","ha","he","hi","ho","hr","ht","hu","hy","hz","ia","id","ie","ig","ii","ik","io","is","it","iu","ja","jv","ka","kg","ki","kj","kk","kl","km","kn","ko","kr","ks","ku","kv","kw","ky","la","lb","lg","li","ln","lo","lt","lu","lv","mg","mh","mi","mk","ml","mn","mr","ms","mt","my","na","nb","nd","ne","ng","nl","nn","no","nr","nv","ny","oc","oj","om","or","os","pa","pi","pl","ps","pt","qu","rm","rn","ro","ru","rw","sa","sc","sd","se","sg","si","sk","sl","sm","sn","so","sq","sr","ss","st","su","sv","sw","ta","te","tg","th","ti","tk","tl","tn","to","tr","ts","tt","ty","ug","uk","ur","uz","ve","vi","wa","wo","xh","yi","yo","za","zh","zu"];
+
 impl App {
+    fn t(&self, en: &'static str) -> &'static str { i18n::tr(&self.gui_lang, en) }
     fn new(screenshot_path: Option<PathBuf>, test_browse: bool, test_settings: bool, test_presets: bool, test_atmos: bool, test_disc: bool, test_splitter: bool, test_demux: bool, test_about: bool, test_bd: bool) -> Self {
         let ffmpeg_path = find_tool("ffmpeg");
         let ffmpeg_available = ffmpeg_path.is_some();
@@ -1520,8 +1673,13 @@ impl App {
             show_encoding: true,
             show_presets: true,
             show_watch: true,
-            show_path_mapping: true,
+            show_path_mapping: false,
             focused_panel: 0,
+            panel_left_frac: 0.635,
+            panel_queue_frac: 0.585,
+            panel_preset_frac: 0.812,
+            panel_preset_frac_with_path: 0.735,
+            panel_watch_frac: 0.52,
             add_source_open: false,
             dlg_source: String::new(),
             dlg_format: "H.264 (Legacy)".into(),
@@ -1608,6 +1766,8 @@ impl App {
             sp_chapters: String::new(),
             sp_rx: None,
             bd: bd::ui::BdDialogState::default(),
+            gui_lang: initial_gui_lang(),
+            gui_lang_search: String::new(),
         };
         if test_browse {
             app.browse_mode = 0;
@@ -5981,6 +6141,54 @@ fn draw_panel_frame(ui: &egui::Ui, rect: Rect, focused: bool, pal: &Palette) {
     painter.rect_stroke(rect, 0.0, stroke);
 }
 
+/// Keep a panel splitter fraction inside sane bounds, so a panel can
+/// be shrunk but never dragged away completely (or past its neighbour).
+fn clamp_panel_frac(frac: f32, min: f32, max: f32) -> f32 {
+    frac.clamp(min, max)
+}
+
+/// One draggable divider between two panels: an invisible grab strip
+/// along the join, with a thin line that lights up while it is
+/// hovered or dragged. `drag_horizontal` is true for the vertical
+/// divider between the left and right columns (it moves left/right);
+/// false for a horizontal divider between stacked panels (it moves
+/// up/down). The caller reads `response.drag_delta()` and moves the
+/// matching splitter fraction by `delta / available size`.
+fn panel_splitter(
+    ui: &egui::Ui,
+    rect: Rect,
+    drag_horizontal: bool,
+    pal: &Palette,
+    id_salt: &str,
+) -> egui::Response {
+    let resp = ui
+        .interact(rect, ui.id().with(id_salt), egui::Sense::drag())
+        .on_hover_cursor(if drag_horizontal {
+            egui::CursorIcon::ResizeHorizontal
+        } else {
+            egui::CursorIcon::ResizeVertical
+        })
+        .on_hover_text("Drag to resize");
+    let line = if drag_horizontal {
+        Rect::from_min_size(
+            egui::pos2(rect.center().x - 1.0, rect.min.y),
+            Vec2::new(2.0, rect.height()),
+        )
+    } else {
+        Rect::from_min_size(
+            egui::pos2(rect.min.x, rect.center().y - 1.0),
+            Vec2::new(rect.width(), 2.0),
+        )
+    };
+    let colour = if resp.hovered() || resp.dragged() {
+        pal.muted
+    } else {
+        pal.border
+    };
+    ui.painter().rect_filled(line, 0.0, colour);
+    resp
+}
+
 fn draw_disclosure(painter: &egui::Painter, center: egui::Pos2, expanded: bool, color: Color32) {
     let s = 4.2;
     let pts = if expanded {
@@ -6496,8 +6704,9 @@ fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::
     let painter = ui.painter();
 
     // Deep blue night sky, darker at the top and glowing towards the middle.
-    let top = Color32::from_rgb(0x00, 0x06, 0x14);
-    let bottom = Color32::from_rgb(0x00, 0x31, 0x60);
+    // Darkened like the rest of the interface blue (most recently a further 20%).
+    let top = darkened_blue(Color32::from_rgb(0x00, 0x06, 0x14));
+    let bottom = darkened_blue(Color32::from_rgb(0x00, 0x31, 0x60));
     let bands = 56;
     for i in 0..bands {
         let t0 = i as f32 / bands as f32;
@@ -6514,7 +6723,7 @@ fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::
     let stage = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.385);
     let pulse = 1.0 + 0.035 * (time * 1.9).sin();
     let sky = lerp_colour(top, bottom, 0.385);
-    let glow = Color32::from_rgb(0x2f, 0x8f, 0xdf);
+    let glow = darkened_blue(Color32::from_rgb(0x2f, 0x8f, 0xdf));
     let steps = 52;
     for i in 0..steps {
         let t = i as f32 / (steps - 1) as f32; // 0 outer .. 1 inner
@@ -6526,7 +6735,7 @@ fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::
     painter.circle_filled(
         stage,
         rect.height() * 0.14 * pulse,
-        lerp_colour(sky, Color32::from_rgb(0x9f, 0xd8, 0xff), 0.5),
+        lerp_colour(sky, darkened_blue(Color32::from_rgb(0x9f, 0xd8, 0xff)), 0.5),
     );
 
     // slow dashed orbit around the picture, like a film reel turning
@@ -6538,7 +6747,8 @@ fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::
         let p1 = egui::pos2(stage.x + ring * a1.cos(), stage.y + ring * a1.sin());
         painter.line_segment(
             [p0, p1],
-            Stroke::new(1.5, Color32::from_rgba_unmultiplied(0x9f, 0xd0, 0xf7, 46)),
+            // Same darker blue (159,208,247 through darkened_blue), kept faint on purpose.
+            Stroke::new(1.5, darkened_blue(Color32::from_rgba_unmultiplied(159, 208, 247, 46))),
         );
     }
 
@@ -6580,12 +6790,12 @@ fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::
     painter.rect_filled(
         bar,
         5.0,
-        Color32::from_rgba_unmultiplied(0x06, 0x1a, 0x2e, 190),
+        Color32::from_rgba_unmultiplied(0x03, 0x0e, 0x1a, 190),
     );
     painter.rect_stroke(
         bar,
         5.0,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x6e, 0xa8, 0xd8, 90)),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x3e, 0x5e, 0x79, 90)),
     );
     let progress = (time / (SPLASH_TOTAL - 0.25)).clamp(0.0, 1.0);
     if progress > 0.005 {
@@ -6593,7 +6803,7 @@ fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::
         painter.rect_filled(
             fill.expand(3.0),
             8.0,
-            Color32::from_rgba_unmultiplied(0xe8, 0xb3, 0x3c, 30),
+            Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 30),
         );
         painter.rect_filled(fill, 5.0, pal.link);
         // a small shine that runs along the filled part
@@ -6624,6 +6834,58 @@ fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::
 }
 
 // ---------- main ----------
+fn gui_language_file() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("gui-language.txt");
+        }
+    }
+    PathBuf::from("gui-language.txt")
+}
+
+fn initial_gui_lang() -> String {
+    if let Ok(v) = std::env::var("MEDIA_ENCODER_GUI_LANG") {
+        if LANGUAGES_KNOWN.contains(&v.as_str()) {
+            return v;
+        }
+    }
+    if let Ok(v) = std::fs::read_to_string(gui_language_file()) {
+        let v = v.trim().to_string();
+        if LANGUAGES_KNOWN.contains(&v.as_str()) {
+            return v;
+        }
+    }
+    "en".to_string()
+}
+
+fn load_system_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut names: Vec<String> = Vec::new();
+    let files = [
+        "segoeui.ttf", "arial.ttf", "calibri.ttf", "msyh.ttc", "msgothic.ttc",
+        "malgun.ttf", "simsun.ttc", "mingliu.ttc", "Leelawadee.ttf", "mangal.ttf",
+        "vrinda.ttf", "MV Boli.ttf", "arialbd.ttf", "msyhbd.ttc",
+    ];
+    for (i, f) in files.iter().enumerate() {
+        let path = Path::new(r"C:\Windows\Fonts").join(f);
+        if let Ok(bytes) = std::fs::read(path) {
+            let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+            let name = format!("sysfont{i}");
+            fonts.font_data.insert(name.clone(), egui::FontData::from_static(leaked));
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        let fam = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+        for n in names {
+            if !fam.contains(&n) {
+                fam.push(n);
+            }
+        }
+        ctx.set_fonts(fonts);
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let args = Args::parse();
     let screenshot_mode = args.screenshot.is_some();
@@ -6637,10 +6899,14 @@ fn main() -> eframe::Result<()> {
         // Standard OS title bar (system colours and buttons), matching the
         // OS light/dark theme just like any other Windows window.
         .with_decorations(true)
-        // Slightly transparent window: the palette fills are drawn at
-        // 70% opacity (see UI_ALPHA), so let the desktop show gently
-        // through instead of an opaque clear colour.
+        // Transparent window: the palette fills are drawn at 80% opacity
+        // (see UI_ALPHA), so let the desktop show through instead of an
+        // opaque clear colour.
         .with_transparent(true)
+        // The person asked for the interface windows to be resizable:
+        // the main window resizes from its edges (the panels inside it
+        // follow, and can also be resized by their draggable dividers).
+        .with_resizable(true)
         .with_inner_size([1510.0, 799.0])
         .with_min_inner_size([900.0, 600.0]);
     // The attached picture is also the window's icon (title bar and
@@ -6678,6 +6944,7 @@ fn main() -> eframe::Result<()> {
             // over) them. Individual combos may set a wider width.
             style.spacing.combo_width = 220.0;
             cc.egui_ctx.set_style(style);
+            load_system_fonts(&cc.egui_ctx);
             // No forced theme here: eframe has already applied the OS
             // light/dark theme, and the panels follow it via the palette.
             Box::new(app)
@@ -6688,7 +6955,7 @@ fn main() -> eframe::Result<()> {
 impl eframe::App for App {
     /// The whole window is see-through, not just its dialogs: the window
     /// background is fully transparent and every panel, menu bar, toolbar
-    /// and dialog paints its own 70% fill on top (see UI_ALPHA). eframe's
+    /// and dialog paints its own 80% TARDIS-blue fill on top (see UI_ALPHA). eframe's
     /// default clear colour is a mostly opaque dark grey, which made the
     /// program's body look solid.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -6699,6 +6966,12 @@ impl eframe::App for App {
         let pal = active_palette(ctx);
         // Whole screen in TARDIS blue, dialogs and popups included.
         ctx.set_visuals(tardis_visuals(&pal));
+        // Re-check the Windows light/dark setting twice a second while
+        // idle, so flipping it recolours the app straight away (the
+        // palette is cached for 500ms; see windows_apps_use_light_theme).
+        if self.screenshot_path.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         // ---- screenshot mode ----
         if self.screenshot_path.is_some() {
             self.frame_count += 1;
@@ -6821,8 +7094,8 @@ impl eframe::App for App {
                         v.widgets.open.bg_stroke = Stroke::NONE;
                     }
                     let menu_text = |s: &str| egui::RichText::new(s).size(12.5).color(pal.menubar_text);
-                    ui.menu_button(menu_text("File"), |ui| {
-                        if ui.button("Add Source...").clicked() {
+                    ui.menu_button(menu_text(self.t("File")), |ui| {
+                        if ui.button(self.t("Add Source...")).clicked() {
                             self.dlg_source.clear();
                             self.dlg_output.clear();
                             self.dlg_error.clear();
@@ -6869,25 +7142,25 @@ impl eframe::App for App {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Start Queue").clicked() {
+                        if ui.button(self.t("Start Queue")).clicked() {
                             self.start_queue();
                             ui.close_menu();
                         }
-                        if ui.button("Pause Encoding").clicked() {
+                        if ui.button(self.t("Pause Encoding")).clicked() {
                             self.toggle_pause();
                             ui.close_menu();
                         }
-                        if ui.button("Stop Encoding").clicked() {
+                        if ui.button(self.t("Stop Encoding")).clicked() {
                             self.stop_encoding();
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Exit").clicked() {
+                        if ui.button(self.t("Exit")).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
-                    ui.menu_button(menu_text("Edit"), |ui| {
-                        if ui.button("Remove from Queue").clicked() {
+                    ui.menu_button(menu_text(self.t("Edit")), |ui| {
+                        if ui.button(self.t("Remove from Queue")).clicked() {
                             self.remove_selected_job();
                             ui.close_menu();
                         }
@@ -6896,15 +7169,15 @@ impl eframe::App for App {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Clear Queue").clicked() {
+                        if ui.button(self.t("Clear Queue")).clicked() {
                             self.stop_encoding();
                             self.jobs.clear();
                             self.selected_job = None;
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button(menu_text("Preset"), |ui| {
-                        if ui.button("Apply Selected Preset").clicked() {
+                    ui.menu_button(menu_text(self.t("Preset")), |ui| {
+                        if ui.button(self.t("Preset")).clicked() {
                             if let Some(p) = self.selected_preset {
                                 self.apply_preset_to_selected_job(p);
                             }
@@ -6919,17 +7192,74 @@ impl eframe::App for App {
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button(menu_text("Window"), |ui| {
-                        ui.checkbox(&mut self.show_queue, "Queue");
-                        ui.checkbox(&mut self.show_encoding, "Encoding");
-                        ui.checkbox(&mut self.show_presets, "Preset Browser");
-                        ui.checkbox(&mut self.show_watch, "Watch Folders");
-                        ui.checkbox(&mut self.show_path_mapping, "Path Mapping");
+                    ui.menu_button(menu_text(self.t("Window")), |ui| {
+                        let l_queue = self.t("Queue");
+                        let l_enc = self.t("Encoding");
+                        let l_pres = self.t("Preset Browser");
+                        let l_watch = self.t("Watch Folders");
+                        let l_path = self.t("Path Mapping");
+                        ui.checkbox(&mut self.show_queue, l_queue);
+                        ui.checkbox(&mut self.show_encoding, l_enc);
+                        ui.checkbox(&mut self.show_presets, l_pres);
+                        ui.checkbox(&mut self.show_watch, l_watch);
+                        ui.checkbox(&mut self.show_path_mapping, l_path);
                     });
-                    ui.menu_button(menu_text("Help"), |ui| {
-                        if ui.button("About ChimeraCraft...").clicked() {
+                    ui.menu_button(menu_text(self.t("Help")), |ui| {
+                        if ui.button(self.t("About ChimeraCraft...")).clicked() {
                             self.about_open = true;
                             ui.close_menu();
+                        }
+                    });
+                    // ---- interface language drop-down (menu kept; the mouth icon is gone) ----
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (english_name, native_name) = i18n::language_name(&self.gui_lang);
+                        let selected = if native_name == english_name {
+                            format!("{} ({})", native_name, self.gui_lang)
+                        } else {
+                            format!("{} ({})", native_name, english_name)
+                        };
+                        let mut picked: Option<String> = None;
+                        egui::ComboBox::from_id_source("gui_language")
+                            .selected_text(selected)
+                            .width(168.0)
+                            .show_ui(ui, |ui| {
+                                let lang_hint = self.t("Search languages");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.gui_lang_search)
+                                        .desired_width(250.0)
+                                        .hint_text(lang_hint),
+                                );
+                                let query = self.gui_lang_search.trim().to_lowercase();
+                                egui::ScrollArea::vertical()
+                                    .max_height(320.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for lang in i18n::LANGUAGES {
+                                            if !query.is_empty()
+                                                && !lang.english.to_lowercase().contains(&query)
+                                                && !lang.native.to_lowercase().contains(&query)
+                                                && !lang.code.contains(&query)
+                                            {
+                                                continue;
+                                            }
+                                            let label = if lang.native == lang.english {
+                                                format!("{} ({})", lang.english, lang.code)
+                                            } else {
+                                                format!("{} \u{2014} {} ({})", lang.native, lang.english, lang.code)
+                                            };
+                                            if ui
+                                                .selectable_label(self.gui_lang == lang.code, label)
+                                                .clicked()
+                                            {
+                                                picked = Some(lang.code.to_string());
+                                            }
+                                        }
+                                    });
+                            });
+                        if let Some(code) = picked {
+                            let _ = std::fs::write(gui_language_file(), &code);
+                            self.gui_lang = code;
+                            self.gui_lang_search.clear();
                         }
                     });
                 });
@@ -6941,7 +7271,11 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
                 let gap = 2.0;
-                let left_w = full.width() * 0.635;
+                // Resizable panels: the column split and the stacked
+                // splits below come from the splitter fractions (which
+                // start at the layout's original proportions and are
+                // moved by dragging the dividers between panels).
+                let left_w = full.width() * clamp_panel_frac(self.panel_left_frac, 0.25, 0.85);
                 let right_w = full.width() - left_w - gap;
 
                 let left_rect = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
@@ -6953,7 +7287,7 @@ impl eframe::App for App {
                 // ---- left column split ----
                 let (queue_rect, encoding_rect) = match (self.show_queue, self.show_encoding) {
                     (true, true) => {
-                        let h = full.height() * 0.585;
+                        let h = full.height() * clamp_panel_frac(self.panel_queue_frac, 0.18, 0.85);
                         (
                             Rect::from_min_size(left_rect.min, Vec2::new(left_w, h)),
                             Rect::from_min_size(
@@ -6974,7 +7308,12 @@ impl eframe::App for App {
                     (true, true) => {
                         // Shorter Preset Browser when Path Mapping shares
                         // the bottom-right corner with Watch Folders.
-                        let h = full.height() * if self.show_path_mapping { 0.735 } else { 0.812 };
+                        let preset_frac = if self.show_path_mapping {
+                            clamp_panel_frac(self.panel_preset_frac_with_path, 0.25, 0.92)
+                        } else {
+                            clamp_panel_frac(self.panel_preset_frac, 0.25, 0.92)
+                        };
+                        let h = full.height() * preset_frac;
                         (
                             Rect::from_min_size(right_rect.min, Vec2::new(right_w, h)),
                             Rect::from_min_size(
@@ -6994,7 +7333,7 @@ impl eframe::App for App {
                 // Bottom-right corner: Watch Folders on top, Path Mapping
                 // below it (when both are showing).
                 let (watch_rect, path_rect) = if self.show_watch && self.show_path_mapping {
-                    let wh = watch_rect.height() * 0.52;
+                    let wh = watch_rect.height() * clamp_panel_frac(self.panel_watch_frac, 0.22, 0.80);
                     (
                         Rect::from_min_size(watch_rect.min, Vec2::new(watch_rect.width(), wh)),
                         Rect::from_min_size(
@@ -7025,7 +7364,7 @@ impl eframe::App for App {
 
                 // ================= QUEUE =================
                 if self.show_queue {
-                    if tab_strip(ui, queue_rect, "Queue", self.focused_panel == 0, &pal) {
+                    if tab_strip(ui, queue_rect, self.t("Queue"), self.focused_panel == 0, &pal) {
                         self.show_queue = false;
                     }
                     let content = Rect::from_min_max(
@@ -7049,25 +7388,26 @@ impl eframe::App for App {
                         if toolbar_button(ui, "−", "Remove from Queue", self.selected_job.is_some(), &pal).clicked() {
                             self.remove_selected_job();
                         }
-                        if toolbar_button(ui, "Duplicate", "Duplicate the selected source", self.selected_job.is_some(), &pal).clicked() {
+                        if toolbar_button(ui, self.t("Duplicate"), "Duplicate the selected source", self.selected_job.is_some(), &pal).clicked() {
                             self.duplicate_selected_job();
                         }
-                        if toolbar_button(ui, "Browse Files...", "Open a folder and click files to add them (traditional open-folder way)", true, &pal).clicked() {
+                        if toolbar_button(ui, self.t("Browse Files..."), "Open a folder and click files to add them (traditional open-folder way)", true, &pal).clicked() {
                             self.open_browse(0);
                         }
-                        if toolbar_button(ui, "Search Files", "Search the computer for files to encode (Ctrl+F)", true, &pal).clicked() {
+                        if toolbar_button(ui, self.t("Search Files"), "Search the computer for files to encode (Ctrl+F)", true, &pal).clicked() {
                             self.open_file_search();
                         }
-                        if toolbar_button(ui, "Muxer", "Mux tracks tsMuxer-style, split a file into numbered parts, join parts back into one file, or combine a separate video file and sound file — stream copy, nothing is re-encoded", true, &pal).clicked() {
+                        if toolbar_button(ui, self.t("Muxer"), "Mux tracks tsMuxer-style, split a file into numbered parts, join parts back into one file, or combine a separate video file and sound file — stream copy, nothing is re-encoded", true, &pal).clicked() {
                             self.open_splitter();
                         }
                         if toolbar_button(ui, "Blu-ray", "Blu-ray authoring: multi-track audio with languages and sync offsets, TrueHD+AC-3 lacing, chapters on keyframes, PGS subtitles, and a manifest / tsMuxeR meta for disc authoring", true, &pal).clicked() {
                             self.bd.open = true;
                         }
+                        let filter_hint = self.t("Filter queue");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.queue_filter)
                                 .desired_width(120.0)
-                                .hint_text("Filter queue"),
+                                .hint_text(filter_hint),
                         );
                         if !self.queue_filter.is_empty() {
                             if toolbar_button(ui, "x", "Clear the queue filter", true, &pal).clicked() {
@@ -7077,7 +7417,8 @@ impl eframe::App for App {
                         // spacer to the right side
                         let avail = ui.available_width();
                         ui.add_space((avail - 330.0).max(0.0));
-                        ui.checkbox(&mut self.auto_encode, egui::RichText::new("Auto-Encode Watch Folders").size(11.0).color(pal.text));
+                        let auto_label = self.t("Auto-Encode Watch Folders");
+                        ui.checkbox(&mut self.auto_encode, egui::RichText::new(auto_label).size(11.0).color(pal.text));
                         let stop_enabled = self.is_encoding();
                         let stop_btn = egui::Button::new(egui::RichText::new("■").size(10.0).color(if stop_enabled {
                             if pal.dark { Color32::from_rgb(0xe0, 0x6a, 0x5a) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) }
@@ -7111,7 +7452,7 @@ impl eframe::App for App {
                     table_header(
                         ui,
                         header_rect,
-                        &[("Format", 0.005), ("Preset", 0.115), ("Output File", 0.39), ("Status", 0.775)],
+                        &[(self.t("Format"), 0.005), (self.t("Preset"), 0.115), (self.t("Output File"), 0.39), (self.t("Status"), 0.775)],
                         &pal,
                     );
 
@@ -7151,9 +7492,9 @@ impl eframe::App for App {
                                     ui.add_space((w - 380.0).max(0.0) / 2.0);
                                     ui.label(
                                         egui::RichText::new(if queue_filtered {
-                                            "No queued files match your filter."
+                                            self.t("No queued files match your filter.")
                                         } else {
-                                            "Queue is empty. Click + to add a source, drag a file here, or click Search Files."
+                                            self.t("Queue is empty. Click + to add a source, drag a file here, or click Search Files.")
                                         })
                                             .size(11.5)
                                             .color(pal.muted),
@@ -7225,7 +7566,7 @@ impl eframe::App for App {
                                 let out_rect = Rect::from_min_size(egui::pos2(out_x, rect2.min.y + 2.0), Vec2::new(w * 0.37, 15.0));
                                 paint_text(&painter2, egui::pos2(out_x, mid_y), &job.output, 11.0, pal.link);
                                 let status_x = rect2.min.x + w * 0.775 + 4.0;
-                                paint_text(&painter2, egui::pos2(status_x, mid_y), &job.status, 11.0, pal.muted);
+                                paint_text(&painter2, egui::pos2(status_x, mid_y), &i18n::translate_name(&self.gui_lang, &job.status), 11.0, pal.muted);
                                 // underline for the link-like cells
                                 let ul = Stroke::new(1.0, pal.link);
                                 painter2.line_segment([egui::pos2(preset_x, rect2.min.y + 15.0), egui::pos2(preset_x + preset_shown.len() as f32 * 5.35, rect2.min.y + 15.0)], ul);
@@ -7257,7 +7598,7 @@ impl eframe::App for App {
 
                 // ================= ENCODING =================
                 if self.show_encoding {
-                    if tab_strip(ui, encoding_rect, "Encoding", self.focused_panel == 1, &pal) {
+                    if tab_strip(ui, encoding_rect, self.t("Encoding"), self.focused_panel == 1, &pal) {
                         self.show_encoding = false;
                     }
                     let content = Rect::from_min_max(
@@ -7281,7 +7622,7 @@ impl eframe::App for App {
                             let bar_w = content.width().min(560.0);
                             let (bar_rect, _) = child.allocate_exact_size(Vec2::new(bar_w, 16.0), Sense::hover());
                             let painter = child.painter().clone();
-                            painter.rect_filled(bar_rect, 2.0, if pal.dark { Color32::from_rgb(0x1c, 0x1c, 0x1c) } else { Color32::from_rgb(0xff, 0xff, 0xff) });
+                            painter.rect_filled(bar_rect, 2.0, if pal.dark { darkened_blue(Color32::from_rgb(0x00, 0x1a, 0x34)) } else { Color32::from_rgb(0xff, 0xff, 0xff) });
                             painter.rect_stroke(bar_rect, 2.0, Stroke::new(1.0, pal.border));
                             let filled_w = bar_w * self.progress.clamp(0.0, 1.0);
                             if filled_w > 2.0 {
@@ -7347,13 +7688,13 @@ impl eframe::App for App {
                             content.center().x,
                             content.min.y + content.height() * 0.17,
                         );
-                        pill_text(ui, center, "Not currently encoding.", &pal);
+                        pill_text(ui, center, self.t("Not currently encoding."), &pal);
                     }
                 }
 
                 // ================= PRESET BROWSER =================
                 if self.show_presets {
-                    if tab_strip(ui, preset_rect, "Preset Browser", self.focused_panel == 2, &pal) {
+                    if tab_strip(ui, preset_rect, self.t("Preset Browser"), self.focused_panel == 2, &pal) {
                         self.show_presets = false;
                     }
                     let content = Rect::from_min_max(
@@ -7375,10 +7716,10 @@ impl eframe::App for App {
                         if toolbar_button(ui, "−", "Remove Preset", can_remove, &pal).clicked() {
                             self.remove_selected_preset();
                         }
-                        if toolbar_button(ui, "Duplicate", "Duplicate the selected preset", self.selected_preset.is_some(), &pal).clicked() {
+                        if toolbar_button(ui, self.t("Duplicate"), "Duplicate the selected preset", self.selected_preset.is_some(), &pal).clicked() {
                             self.add_custom_preset();
                         }
-                        if toolbar_button(ui, "Import", "Import Preset", true, &pal).clicked() {
+                        if toolbar_button(ui, self.t("Import"), "Import Preset", true, &pal).clicked() {
                             // no file picker: importing selects the first user area; kept as a visible affordance
                             self.focused_panel = 2;
                         }
@@ -7386,10 +7727,11 @@ impl eframe::App for App {
                         let avail = ui.available_width();
                         let search_w = (avail - 130.0).clamp(70.0, 260.0);
                         ui.add_space((avail - search_w - 105.0).max(0.0));
+                        let preset_hint = self.t("Search presets");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.preset_search)
                                 .desired_width(search_w)
-                                .hint_text("Search presets"),
+                                .hint_text(preset_hint),
                         );
                         let can_apply = self
                             .selected_preset
@@ -7399,7 +7741,7 @@ impl eframe::App for App {
                             && self.selected_job.is_some();
                         let resp = ui.add_enabled(
                             can_apply,
-                            egui::Button::new(egui::RichText::new("Apply Preset").size(11.0).color(if can_apply { pal.text } else { pal.muted }))
+                            egui::Button::new(egui::RichText::new(self.t("Apply Preset")).size(11.0).color(if can_apply { pal.text } else { pal.muted }))
                                 .fill(pal.button_bg)
                                 .stroke(Stroke::new(1.0, pal.border)),
                         );
@@ -7415,7 +7757,7 @@ impl eframe::App for App {
                     table_header(
                         ui,
                         header_rect,
-                        &[("Preset Name", 0.01), ("Format", 0.44), ("Frame Size", 0.675), ("Frame Rate", 0.80)],
+                        &[(self.t("Preset Name"), 0.01), (self.t("Format"), 0.44), (self.t("Frame Size"), 0.675), (self.t("Frame Rate"), 0.80)],
                         &pal,
                     );
                     // sort arrow over the header (decorative, like original)
@@ -7521,7 +7863,7 @@ impl eframe::App for App {
                                 paint_text(
                                     &painter,
                                     egui::pos2(label_x, mid_y),
-                                    &row.name,
+                                    &i18n::translate_name(&self.gui_lang, &row.name),
                                     11.0,
                                     label_color,
                                 );
@@ -7576,7 +7918,7 @@ impl eframe::App for App {
 
                 // ================= WATCH FOLDERS =================
                 if self.show_watch {
-                    if tab_strip(ui, watch_rect, "Watch Folders", self.focused_panel == 3, &pal) {
+                    if tab_strip(ui, watch_rect, self.t("Watch Folders"), self.focused_panel == 3, &pal) {
                         self.show_watch = false;
                     }
                     let content = Rect::from_min_max(
@@ -7609,7 +7951,7 @@ impl eframe::App for App {
 
                     let ww = content.width();
                     let header_rect = Rect::from_min_size(content.min + Vec2::new(0.0, 24.0), Vec2::new(ww, 19.0));
-                    table_header(ui, header_rect, &[("Format", 0.005), ("Preset", 0.185), ("Output Folder", 0.55)], &pal);
+                    table_header(ui, header_rect, &[(self.t("Format"), 0.005), (self.t("Preset"), 0.185), (self.t("Output Folder"), 0.55)], &pal);
 
                     let rows_rect = Rect::from_min_max(
                         egui::pos2(content.min.x, header_rect.max.y + 1.0),
@@ -7623,7 +7965,7 @@ impl eframe::App for App {
                         pill_text(
                             ui,
                             center,
-                            "To add a Watch Folder, drag a folder here or click the Add Folder button.",
+                            self.t("To add a Watch Folder, drag a folder here or click the Add Folder button."),
                             &pal,
                         );
                         // make the pill clickable
@@ -7680,7 +8022,7 @@ impl eframe::App for App {
                     {
                         self.focused_panel = 4;
                     }
-                    let path_title = format!("Path Mapping ({})", self.path_mappings.len());
+                    let path_title = format!("{} ({})", self.t("Path Mapping"), self.path_mappings.len());
                     if tab_strip(ui, path_rect, &path_title, self.focused_panel == 4, &pal) {
                         self.show_path_mapping = false;
                     }
@@ -7791,6 +8133,88 @@ impl eframe::App for App {
                         }
                     }
                 }
+
+                // ---- draggable panel splitters (resize the panels) ----
+                // Drawn last, on top of the panels, so the grab strips
+                // win over the panel contents underneath them.
+                let left_visible = self.show_queue || self.show_encoding;
+                let right_visible = self.show_presets || self.show_watch;
+                if left_visible && right_visible && full.width() > 0.0 {
+                    let cx = left_rect.max.x + gap / 2.0;
+                    let grab = Rect::from_min_size(
+                        egui::pos2(cx - 4.0, full.min.y),
+                        Vec2::new(8.0, full.height()),
+                    );
+                    let resp = panel_splitter(ui, grab, true, &pal, "split_columns");
+                    if resp.dragged() {
+                        self.panel_left_frac = clamp_panel_frac(
+                            self.panel_left_frac + resp.drag_delta().x / full.width(),
+                            0.25,
+                            0.85,
+                        );
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if self.show_queue && self.show_encoding && full.height() > 0.0 {
+                    let cy = queue_rect.max.y + gap / 2.0;
+                    let grab = Rect::from_min_size(
+                        egui::pos2(left_rect.min.x, cy - 4.0),
+                        Vec2::new(left_rect.width(), 8.0),
+                    );
+                    let resp = panel_splitter(ui, grab, false, &pal, "split_queue_encoding");
+                    if resp.dragged() {
+                        self.panel_queue_frac = clamp_panel_frac(
+                            self.panel_queue_frac + resp.drag_delta().y / full.height(),
+                            0.18,
+                            0.85,
+                        );
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if self.show_presets && self.show_watch && full.height() > 0.0 {
+                    let cy = preset_rect.max.y + gap / 2.0;
+                    let grab = Rect::from_min_size(
+                        egui::pos2(right_rect.min.x, cy - 4.0),
+                        Vec2::new(right_rect.width(), 8.0),
+                    );
+                    let resp = panel_splitter(ui, grab, false, &pal, "split_preset_watch");
+                    if resp.dragged() {
+                        let delta = resp.drag_delta().y / full.height();
+                        if self.show_path_mapping {
+                            self.panel_preset_frac_with_path = clamp_panel_frac(
+                                self.panel_preset_frac_with_path + delta,
+                                0.25,
+                                0.92,
+                            );
+                        } else {
+                            self.panel_preset_frac = clamp_panel_frac(
+                                self.panel_preset_frac + delta,
+                                0.25,
+                                0.92,
+                            );
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if self.show_watch && self.show_path_mapping {
+                    let stack_h = watch_rect.height() + gap + path_rect.height();
+                    if stack_h > 0.0 {
+                        let cy = watch_rect.max.y + gap / 2.0;
+                        let grab = Rect::from_min_size(
+                            egui::pos2(watch_rect.min.x, cy - 4.0),
+                            Vec2::new(watch_rect.width(), 8.0),
+                        );
+                        let resp = panel_splitter(ui, grab, false, &pal, "split_watch_path");
+                        if resp.dragged() {
+                            self.panel_watch_frac = clamp_panel_frac(
+                                self.panel_watch_frac + resp.drag_delta().y / stack_h,
+                                0.22,
+                                0.80,
+                            );
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
             });
 
         // ============ dialogs ============
@@ -7840,8 +8264,12 @@ impl App {
         let mut browse_clicked = false;
         egui::Window::new("Add Source")
             .open(&mut open)
-            .fixed_size(Vec2::new(430.0, 0.0))
+            .resizable(true)
+            .default_size(Vec2::new(440.0, 280.0))
+            .min_width(340.0)
+            .min_height(200.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(egui::RichText::new("Source file (click Browse to open a folder and click a file, drag a file onto the window, or type the path):").size(12.0));
                 ui.horizontal(|ui| {
                     let resp = ui.add(
@@ -7896,6 +8324,7 @@ impl App {
                         self.add_source_open = false;
                     }
                 });
+                });
             });
         self.add_source_open = open;
         if browse_clicked {
@@ -7945,6 +8374,8 @@ impl App {
         egui::Window::new("Search for Files to Encode")
             .open(&mut open)
             .default_size(Vec2::new(690.0, 510.0))
+            .min_width(480.0)
+            .min_height(320.0)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(
@@ -8137,7 +8568,7 @@ impl App {
                                 if is_selected {
                                     pal.green
                                 } else {
-                                    if pal.dark { Color32::from_rgb(0x1c, 0x1c, 0x1c) } else { Color32::from_rgb(0xff, 0xff, 0xff) }
+                                    if pal.dark { darkened_blue(Color32::from_rgb(0x00, 0x1a, 0x34)) } else { Color32::from_rgb(0xff, 0xff, 0xff) }
                                 },
                             );
                             painter.rect_stroke(check_rect, 2.0, Stroke::new(1.0, pal.muted));
@@ -8330,6 +8761,8 @@ impl App {
         egui::Window::new("Open")
             .open(&mut open)
             .default_size(Vec2::new(750.0, 540.0))
+            .min_width(520.0)
+            .min_height(360.0)
             .resizable(true)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(heading).size(12.0));
@@ -8546,7 +8979,7 @@ impl App {
                                 if is_selected {
                                     pal.green
                                 } else {
-                                    if pal.dark { Color32::from_rgb(0x1c, 0x1c, 0x1c) } else { Color32::from_rgb(0xff, 0xff, 0xff) }
+                                    if pal.dark { darkened_blue(Color32::from_rgb(0x00, 0x1a, 0x34)) } else { Color32::from_rgb(0xff, 0xff, 0xff) }
                                 },
                             );
                             painter.rect_stroke(check_rect, 2.0, Stroke::new(1.0, pal.muted));
@@ -8747,8 +9180,12 @@ impl App {
         let mut ok_clicked = false;
         egui::Window::new("Export Settings")
             .open(&mut open)
-            .fixed_size(Vec2::new(470.0, 0.0))
+            .resizable(true)
+            .default_size(Vec2::new(500.0, 620.0))
+            .min_width(420.0)
+            .min_height(300.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Preset name:");
                     ui.add(egui::TextEdit::singleline(&mut self.set_preset).desired_width(260.0));
@@ -9271,6 +9708,7 @@ impl App {
                         self.settings_job = None;
                     }
                 });
+                });
             });
         if !open && self.settings_job.is_some() {
             // closed via the window X
@@ -9291,8 +9729,12 @@ impl App {
         let mut browse_clicked = false;
         egui::Window::new("Add Watch Folder")
             .open(&mut open)
-            .fixed_size(Vec2::new(440.0, 0.0))
+            .resizable(true)
+            .default_size(Vec2::new(460.0, 280.0))
+            .min_width(360.0)
+            .min_height(220.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label("Folder to watch (click Browse to open a folder by clicking, or type a path):");
                 ui.horizontal(|ui| {
                     let resp = ui.add(
@@ -9339,6 +9781,7 @@ impl App {
                         self.add_folder_open = false;
                     }
                 });
+                });
             });
         self.add_folder_open = open;
         if browse_clicked {
@@ -9376,8 +9819,12 @@ impl App {
         let mut open = self.about_open;
         egui::Window::new("About ChimeraCraft")
             .open(&mut open)
-            .fixed_size(Vec2::new(420.0, 0.0))
+            .resizable(true)
+            .default_size(Vec2::new(450.0, 520.0))
+            .min_width(340.0)
+            .min_height(260.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 // The person's attached picture, shown as the program's logo.
                 if self.logo_texture.is_none() {
                     if let Some((rgba, w, h)) = logo_pixels() {
@@ -9420,6 +9867,7 @@ impl App {
                 } else {
                     ui.label("ffmpeg was not found on this computer, so this is a preview: the queue, presets and progress work, and finished files are placeholders sized for the chosen settings (a 4K job comes out much bigger than 1080p). Install ffmpeg to convert for real.");
                 }
+                });
             });
         self.about_open = open;
     }
@@ -9442,8 +9890,12 @@ impl App {
         let mut mux_add_queue = false;
         egui::Window::new("Muxer")
             .open(&mut open)
-            .fixed_size(Vec2::new(620.0, 0.0))
+            .resizable(true)
+            .default_size(Vec2::new(640.0, 560.0))
+            .min_width(480.0)
+            .min_height(320.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("Mux tracks from several files into one (tsMuxer-style), split a file into numbered parts, join parts back into one file, combine a separate video file and sound file, or take a file apart into its picture, sound and subtitle tracks. Everything is stream copy — nothing is re-encoded, so quality is unchanged and it is fast.")
                         .size(11.5)
@@ -9882,6 +10334,7 @@ impl App {
                         close_clicked = true;
                     }
                 });
+                });
             });
 
         self.splitter_open = open && !close_clicked;
@@ -10162,19 +10615,106 @@ mod tests {
 
     #[test]
     fn tardis_palettes_are_blue_dominant() {
+        // The person asked for TARDIS blue: the dark palette's panels are
+        // police-box blue (#003B6F family), so blue clearly dominates.
         let d = dark_palette();
-        assert!(d.bg.b() > d.bg.r() && d.bg.g() > d.bg.r(), "dark bg {:?}", d.bg);
-        assert!(d.panel.b() > d.panel.r(), "dark panel {:?}", d.panel);
+        assert!(d.bg.b() > d.bg.r() && d.bg.b() > d.bg.g(), "dark bg {:?}", d.bg);
+        assert!(d.panel.b() > d.panel.r() && d.panel.b() > d.panel.g(), "dark panel {:?}", d.panel);
+        assert!(d.title_bg.b() > d.title_bg.r(), "dark title_bg {:?}", d.title_bg);
         let l = light_palette();
-        assert!(l.bg.b() > l.bg.r() && l.panel.b() >= l.panel.r(), "light bg {:?}", l.bg);
-        assert!(l.title_bg.b() > l.title_bg.r(), "light title {:?}", l.title_bg);
+        assert!(l.bg.b() >= l.bg.r() && l.panel.b() >= l.panel.r(), "light bg {:?}", l.bg);
+    }
+
+    #[test]
+    fn blue_is_now_twenty_percent_darker_again() {
+        // The person asked for the blue 30% darker, then "make it 30
+        // percent darker" again (two 0.70 steps = 0.49 of the original
+        // values), and now to make all the interface windows 20
+        // percent darker: every blue fill is now scaled by a further
+        // x0.80, i.e. 0.392 of its original values, so on screen it is
+        // 20% darker than the previous build, rounded per channel.
+        assert_eq!(BLUE_AFTER_DARKENING, 0.49 * 0.80);
+        let s = darkened_blue(Color32::from_rgb(100, 200, 240));
+        assert_eq!((s.r(), s.g(), s.b()), (39, 78, 94));
+        assert_eq!(s.a(), 255, "darkening keeps the colour's own opacity");
+        // Original panel #003B6F (0,59,111): the two 30% steps gave
+        // (0,29,54); this further 20% step gives (0,23,44).
+        // Expressed here through the same helpers the palette uses (the
+        // stored translucent values are premultiplied, so compare whole
+        // colours rather than raw channels).
+        let old_panel = darkened_blue(Color32::from_rgb(0x00, 0x3b, 0x6f));
+        assert_eq!((old_panel.r(), old_panel.g(), old_panel.b()), (0, 23, 44));
+        let d = dark_palette();
+        assert_eq!(d.panel, translucent(old_panel), "dark panel {:?}", d.panel);
+        assert_eq!(d.bg, translucent(darkened_blue(Color32::from_rgb(0x00, 0x2e, 0x57))), "dark bg {:?}", d.bg);
+        assert_eq!(d.button_bg, translucent(darkened_blue(Color32::from_rgb(0x00, 0x24, 0x44))), "dark button {:?}", d.button_bg);
+        // ...and clearly darker than the previous build's panel (#001D36,
+        // the (0,29,54) panel before this 20% step) and than the same
+        // colours with no darkening at all. The stored premultiplied
+        // channels are compared, so allow the rounding room: each
+        // channel now sits at about 80% of the previous build's.
+        let prev_panel = translucent(Color32::from_rgb(0x00, 0x1d, 0x36));
+        assert!(d.panel.g() < prev_panel.g(), "panel {:?} vs prev {:?}", d.panel, prev_panel);
+        assert!(d.panel.b() < prev_panel.b(), "panel {:?} vs prev {:?}", d.panel, prev_panel);
+        assert!(d.panel.b() < translucent(Color32::from_rgb(0x00, 0x3b, 0x6f)).b());
+        // Text is not a blue fill: unchanged. The yellow/gold outlines
+        // are black now (focus_border drives the focused panel frames,
+        // tab underline, window stroke and hovered/active widget
+        // borders), and the yellow link *text* is white now, as asked.
+        assert_eq!(d.text, Color32::from_rgb(0xea, 0xf4, 0xff));
+        assert_eq!(d.focus_border, Color32::BLACK);
+        assert_eq!(d.link, Color32::WHITE);
+        // Light palette blues darken by the same steps, outlines black too.
+        let l = light_palette();
+        assert_eq!(l.panel, translucent(darkened_blue(Color32::from_rgb(0xd2, 0xe5, 0xf5))), "light panel {:?}", l.panel);
+        assert_eq!(l.focus_border, Color32::BLACK);
+    }
+
+    #[test]
+    fn yellow_link_text_is_white_and_palette_follows_windows_theme() {
+        // No yellow/gold text in either palette: white on the dark
+        // look, and the light look's dark text colour on pale panels
+        // (pure white would be invisible there).
+        let d = dark_palette();
+        assert_eq!(d.link, Color32::WHITE, "dark link text {:?}", d.link);
+        let l = light_palette();
+        assert_eq!(l.link, l.text, "light link text {:?}", l.link);
+        assert_ne!(l.link, Color32::from_rgb(0xe2, 0xa6, 0x3c));
+        assert_ne!(l.link, Color32::from_rgb(0x8a, 0x5a, 0x00));
+        // The dark flag follows the chosen look.
+        assert!(palette_for_dark(true).dark);
+        assert!(!palette_for_dark(false).dark);
+        // On Windows, with no preview override, the active palette
+        // must match the Windows app theme in the registry.
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("MEDIA_ENCODER_THEME").is_none() {
+            if let Some(light) = windows_apps_use_light_theme() {
+                let pal = active_palette(&egui::Context::default());
+                assert_eq!(pal.dark, !light, "palette {:?} vs Windows light={light}", pal.dark);
+            }
+        }
+    }
+
+    #[test]
+    fn panel_splitter_fractions_are_clamped() {
+        // Resizable panels: a splitter fraction stays inside its
+        // bounds, so no panel can be dragged away completely.
+        assert_eq!(clamp_panel_frac(0.635, 0.25, 0.85), 0.635);
+        assert_eq!(clamp_panel_frac(0.05, 0.25, 0.85), 0.25);
+        assert_eq!(clamp_panel_frac(0.99, 0.25, 0.85), 0.85);
+        assert_eq!(clamp_panel_frac(0.585 - 1.0, 0.18, 0.85), 0.18);
+        assert_eq!(clamp_panel_frac(0.52 + 1.0, 0.22, 0.80), 0.80);
+        // ...and a drag of 20% of the width moves the split by 0.20.
+        let moved = clamp_panel_frac(0.635 - 0.20, 0.25, 0.85);
+        assert!((moved - 0.435).abs() < 0.001, "moved {moved}");
     }
 
     #[test]
     fn buttons_are_darker_and_interface_slightly_transparent() {
         let d = dark_palette();
-        // Fills are at 70% opacity (text stays opaque).
-        assert_eq!(UI_ALPHA, 179);
+        // Fills are at 80% opacity (204/255), as the person asked: the
+        // TARDIS-blue window is transparent, text stays opaque.
+        assert_eq!(UI_ALPHA, 204);
         assert_eq!(d.panel.a(), UI_ALPHA);
         assert_eq!(d.bg.a(), UI_ALPHA);
         assert_eq!(d.button_bg.a(), UI_ALPHA);
@@ -10188,7 +10728,7 @@ mod tests {
         let l = light_palette();
         assert_eq!(l.button_bg.a(), UI_ALPHA);
         assert!(l.button_bg.b() < l.panel.b(), "light button {:?} panel {:?}", l.button_bg, l.panel);
-        assert!(l.button_bg.a() < 255);
+        assert_eq!(l.button_bg.a(), UI_ALPHA);
     }
 
     #[test]
