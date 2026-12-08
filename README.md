@@ -3,6 +3,18 @@
 A desktop media encoder for converting audio and video: queue files, pick a
 preset, set the output, and press start.
 
+## What's new in 0.7.0
+
+- **Solid blue interface**: the deep navy-blue look is fully opaque
+  again — nothing from behind the window shows through the panels —
+  with the gold focus border and gold queue links.
+- **Scalable interface**: Window menu (or the percentage button in the
+  menu bar) scales the whole window — panels, buttons and fonts —
+  from 75% to 200% (Ctrl `=` / `-` / `0` shortcuts too); the size you
+  pick is remembered next time.
+- **Dolby Atmos presets** in the preset browser, with height-object
+  layouts (5.1.4 / 7.1.4 streaming MP4).
+
 - **Graphics-card (GPU) encoding**: tick **Use GPU** in the queue
   toolbar (on by default) and H.264, HEVC and AV1 pictures encode on
   the graphics card instead of the regular processor — much faster.
@@ -116,7 +128,7 @@ On Windows you can also build an `.msi` installer with the [WiX
 Toolset](https://wixtoolset.org/) v5 (`dotnet tool install --global wix`):
 point `BinDir` at a folder holding `ChimeraCraft.exe`, the manual PDF,
 `README.txt` and `LICENSE.txt` (a copy of `LICENSE`), then
-`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.5.1 -d BinDir=<folder> -o ChimeraCraft.msi`
+`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.7.0 -d BinDir=<folder> -o ChimeraCraft.msi`
 (`-arch x86` / `-arch arm64` for the other Windows builds). The release
 workflow builds all three `.msi` files automatically.
 

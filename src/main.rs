@@ -66,10 +66,12 @@ struct Args {
 }
 
 // ---------- colours ----------
-// The whole screen follows the operating system's light/dark setting:
-// dark mode uses the deep-blue palette, light mode the pale palette —
-// both at 80% opacity (see UI_ALPHA), as the person asked. Text stays
-// fully opaque in both so words remain readable.
+// The person asked for the blue look back, so the whole screen is
+// blue in both operating-system modes: dark mode uses the deep
+// navy-blue palette of the person's picture (dark blue menu strip
+// with pale text, gold focus border), light mode the pale blue
+// palette — both fully opaque (see UI_ALPHA), so nothing from behind
+// the window shows through. Text stays fully opaque in both.
 #[derive(Clone, Copy)]
 struct Palette {
     dark: bool,
@@ -100,27 +102,16 @@ struct Palette {
     button_active: Color32,
 }
 
-/// The whole interface is transparent TARDIS blue at 80% opacity:
-/// background-style colours are drawn at this opacity (204/255 = 80%, as
-/// the person asked) so the desktop gently shows through, while text
-/// stays fully opaque and readable.
-const UI_ALPHA: u8 = 204;
+/// Every fill is fully opaque (255): on the retry the person showed a
+/// picture where the old 80% see-through panels let writing from
+/// behind the window ghost through the interface, so the panels are
+/// solid again, like the original window.
+const UI_ALPHA: u8 = 255;
 
-/// The person asked to "make the blue 30 percent darker", twice, and
-/// now to make "all the interface windows 20 percent darker": every
-/// blue background fill below is scaled to 39.2% of its original red,
-/// green and blue values — two 30%-darker steps (0.70 x 0.70 = 0.49)
-/// followed by one further 20%-darker step (x 0.80), so the on-screen
-/// colours are 20% darker than the previous build (e.g. the original
-/// panel #003B6F, shown as #001D36 after the two 30% steps, is now
-/// shown as #00172C) — at every state (resting, hovered, selected).
-/// This one factor drives both palettes and the egui visuals built
-/// from them, so the main window, its panels and every pop-up dialog
-/// darken together. Text and the green status colour are not blue
-/// fills and keep their colours, so words stay readable on the darker
-/// blue. The yellow/gold outlines are black instead (see
-/// `focus_border` in both palettes).
-const BLUE_AFTER_DARKENING: f32 = 0.49 * 0.80;
+/// Kept as the single scaling knob `darkened_blue` applies to fills;
+/// the blue palettes below are already the exact on-screen values, so
+/// the factor is 1.0 (no further darkening).
+const BLUE_AFTER_DARKENING: f32 = 1.0;
 
 fn darkened_blue(c: Color32) -> Color32 {
     let scaled = |v: u8| (v as f32 * BLUE_AFTER_DARKENING).round() as u8;
@@ -131,11 +122,10 @@ fn translucent(c: Color32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), UI_ALPHA)
 }
 
-/// Darken the blue (the steps described at `BLUE_AFTER_DARKENING`,
-/// most recently a further 20%) and apply the slight transparency to
-/// one palette: the fills that paint large areas (panels, headers,
-/// tabs, buttons, title bar, lines) become darker and a touch
-/// see-through; text colours stay unchanged and solid.
+/// Apply the single `BLUE_AFTER_DARKENING` factor (now 1.0) and the
+/// UI opacity (now fully opaque) to the dark blue palette's fills: large-area
+/// fills (panels, headers, tabs, buttons, title bar, lines) go
+/// through this helper; text colours stay unchanged and solid.
 fn with_ui_transparency(mut pal: Palette) -> Palette {
     pal.bg = translucent(darkened_blue(pal.bg));
     pal.panel = translucent(darkened_blue(pal.panel));
@@ -157,9 +147,9 @@ fn with_ui_transparency(mut pal: Palette) -> Palette {
     pal
 }
 
-/// Apply only the 80% opacity (no darkening) to a palette's fills:
-/// the OS light look is already pale, so darkening it too (as the dark
-/// blue look needs) turned it murky mid-grey. Text colours stay solid.
+/// Apply only the UI opacity (now fully opaque, no darkening) to a
+/// palette's fills: the OS light look is already pale. Text colours
+/// stay solid.
 fn at_ui_alpha(mut pal: Palette) -> Palette {
     pal.bg = translucent(pal.bg);
     pal.panel = translucent(pal.panel);
@@ -179,88 +169,81 @@ fn at_ui_alpha(mut pal: Palette) -> Palette {
 }
 
 fn dark_palette() -> Palette {
-    // The operating system's dark scheme: deep police-box blue across
-    // the whole screen, as in the picture the person attached. Every
-    // fill is drawn at 80% opacity (see UI_ALPHA) over the transparent
-    // window, so the desktop gently shows through, and darkened (see
-    // BLUE_AFTER_DARKENING, so the panel shown is #00172C). Pale icy
-    // text stays fully opaque and readable; the former gold/yellow
-    // focus outlines are black and the former gold link text is white,
-    // both as the person asked earlier.
+    // The person's blue look (their attached picture): deep navy
+    // panels (#001c36 body, near-black-blue headers and menu strip,
+    // pale blue-white text). Every fill is fully opaque (see
+    // UI_ALPHA) so nothing shows through from behind the window.
+    // The focused panel keeps the original's gold border and the
+    // queue links their gold colour, so they stand out on the blue.
     with_ui_transparency(Palette {
         dark: true,
-        bg: Color32::from_rgb(0x00, 0x2e, 0x57),
-        panel: Color32::from_rgb(0x00, 0x3b, 0x6f),
-        panel_bright: Color32::from_rgb(0x00, 0x47, 0x82),
-        header_bg: Color32::from_rgb(0x00, 0x33, 0x63),
-        tab_bg: Color32::from_rgb(0x00, 0x27, 0x4f),
-        tab_active: Color32::from_rgb(0x00, 0x47, 0x82),
-        border: Color32::from_rgb(0x00, 0x12, 0x24),
-        // Was lamp-gold; the person asked for the yellow outlines black.
-        focus_border: Color32::BLACK,
-        text: Color32::from_rgb(0xea, 0xf4, 0xff),
-        muted: Color32::from_rgb(0xa8, 0xc8, 0xe8),
-        faint_line: Color32::from_rgb(0x1a, 0x56, 0x86),
-        // Was gold/yellow; the person asked for the yellow text white.
-        link: Color32::WHITE,
-        selected_bg: Color32::from_rgb(0x00, 0x5a, 0x9e),
+        bg: Color32::from_rgb(0x00, 0x18, 0x2e),
+        panel: Color32::from_rgb(0x00, 0x1c, 0x36),
+        panel_bright: Color32::from_rgb(0x03, 0x2a, 0x47),
+        header_bg: Color32::from_rgb(0x00, 0x12, 0x24),
+        tab_bg: Color32::from_rgb(0x00, 0x0d, 0x1c),
+        tab_active: Color32::from_rgb(0x03, 0x2f, 0x52),
+        border: Color32::from_rgb(0x00, 0x08, 0x14),
+        // The gold border around the focused panel in the capture.
+        focus_border: Color32::from_rgb(0xb8, 0x8a, 0x1e),
+        text: Color32::from_rgb(0xd9, 0xe8, 0xf4),
+        muted: Color32::from_rgb(0x8f, 0xad, 0xc4),
+        faint_line: Color32::from_rgb(0x05, 0x30, 0x4e),
+        // Gold queue links, as in the capture.
+        link: Color32::from_rgb(0xd9, 0xa4, 0x41),
+        selected_bg: Color32::from_rgb(0x06, 0x40, 0x6b),
         green: Color32::from_rgb(0x3f, 0xa8, 0x4e),
-        pill_bg: Color32::from_rgb(0x00, 0x33, 0x63),
-        title_bg: Color32::from_rgb(0x00, 0x27, 0x47),
-        title_text: Color32::from_rgb(0xea, 0xf4, 0xff),
-        title_button_hover: Color32::from_rgb(0x00, 0x47, 0x82),
-        title_button_active: Color32::from_rgb(0x00, 0x5a, 0x9e),
-        title_border: Color32::from_rgb(0x00, 0x12, 0x24),
-        menubar_text: Color32::from_rgb(0xea, 0xf4, 0xff),
-        // Buttons darker than the panels: deep navy at rest, a touch
-        // lighter on hover, still dark when pressed.
-        button_bg: Color32::from_rgb(0x00, 0x24, 0x44),
-        button_hover: Color32::from_rgb(0x00, 0x33, 0x63),
-        button_active: Color32::from_rgb(0x00, 0x47, 0x82),
+        pill_bg: Color32::from_rgb(0x05, 0x30, 0x4e),
+        // Dark blue menu strip with pale text, like the blue picture.
+        title_bg: Color32::from_rgb(0x00, 0x0d, 0x1c),
+        title_text: Color32::from_rgb(0xe8, 0xf2, 0xfa),
+        title_button_hover: Color32::from_rgb(0x06, 0x30, 0x4e),
+        title_button_active: Color32::from_rgb(0x0a, 0x44, 0x68),
+        title_border: Color32::from_rgb(0x06, 0x30, 0x4e),
+        menubar_text: Color32::from_rgb(0xe8, 0xf2, 0xfa),
+        // Buttons darker than the panels, lighter on hover/press.
+        button_bg: Color32::from_rgb(0x00, 0x14, 0x28),
+        button_hover: Color32::from_rgb(0x05, 0x35, 0x59),
+        button_active: Color32::from_rgb(0x08, 0x47, 0x73),
     })
 }
 
 fn light_palette() -> Palette {
-    // The operating system's light scheme: pale blue-white panels (no
-    // extra darkening — that is only for the deep-blue dark look),
-    // deep navy text, and a pale menu bar, so the whole screen follows
-    // a light Windows/macOS setting just like the dark look follows a
-    // dark one. Every fill is at 80% opacity (see `at_ui_alpha`);
-    // text stays solid so it stays readable over the desktop showing
-    // through.
+    // The operating system's light scheme, still blue: pale blue
+    // panels, dark blue text, and a pale blue menu bar, so the whole
+    // screen follows a light Windows/macOS setting while staying in
+    // the blue family. Every fill is fully opaque (see
+    // `at_ui_alpha`); text stays solid. The focused-panel border and
+    // links keep the original's gold, darkened enough to read on
+    // pale panels.
     at_ui_alpha(Palette {
         dark: false,
-        bg: Color32::from_rgb(0xe3, 0xee, 0xf8),
-        panel: Color32::from_rgb(0xef, 0xf5, 0xfb),
-        panel_bright: Color32::from_rgb(0xf7, 0xfa, 0xfd),
-        header_bg: Color32::from_rgb(0xcf, 0xe2, 0xf2),
-        tab_bg: Color32::from_rgb(0xd8, 0xe7, 0xf4),
-        tab_active: Color32::from_rgb(0xb9, 0xd2, 0xe8),
-        border: Color32::from_rgb(0x8a, 0xa8, 0xc2),
-        // Yellow/gold outlines are black in this palette too.
-        focus_border: Color32::BLACK,
-        text: Color32::from_rgb(0x0b, 0x2f, 0x4f),
-        muted: Color32::from_rgb(0x3e, 0x6b, 0x8f),
-        faint_line: Color32::from_rgb(0xc3, 0xd8, 0xec),
-        // Was brown-gold; no yellow text here either. Pure white would
-        // vanish on these pale panels, so in the light look the link
-        // text takes the theme's dark text colour (it is white in the
-        // dark look, where the person saw the yellow).
-        link: Color32::from_rgb(0x0b, 0x2f, 0x4f),
-        selected_bg: Color32::from_rgb(0xa9, 0xc8, 0xe6),
+        bg: Color32::from_rgb(0xdc, 0xeb, 0xf5),
+        panel: Color32::from_rgb(0xea, 0xf3, 0xfa),
+        panel_bright: Color32::from_rgb(0xf7, 0xfb, 0xff),
+        header_bg: Color32::from_rgb(0xcb, 0xdf, 0xf0),
+        tab_bg: Color32::from_rgb(0xbf, 0xd8, 0xec),
+        tab_active: Color32::from_rgb(0xa9, 0xca, 0xe2),
+        border: Color32::from_rgb(0x6e, 0x93, 0xb4),
+        focus_border: Color32::from_rgb(0xa6, 0x7c, 0x00),
+        text: Color32::from_rgb(0x10, 0x2a, 0x3f),
+        muted: Color32::from_rgb(0x4a, 0x68, 0x82),
+        faint_line: Color32::from_rgb(0xb9, 0xd2, 0xe6),
+        link: Color32::from_rgb(0x7a, 0x52, 0x00),
+        selected_bg: Color32::from_rgb(0xa9, 0xcc, 0xe8),
         green: Color32::from_rgb(0x0f, 0x7a, 0x3d),
-        pill_bg: Color32::from_rgb(0xcf, 0xe2, 0xf2),
-        // Pale menu bar with dark text, like a light OS title/menu area.
-        title_bg: Color32::from_rgb(0xf2, 0xf6, 0xfa),
-        title_text: Color32::from_rgb(0x0b, 0x2f, 0x4f),
-        title_button_hover: Color32::from_rgb(0xd3, 0xe3, 0xf1),
-        title_button_active: Color32::from_rgb(0xb4, 0xcc, 0xe4),
-        title_border: Color32::from_rgb(0x9f, 0xb8, 0xd2),
-        menubar_text: Color32::from_rgb(0x0b, 0x2f, 0x4f),
+        pill_bg: Color32::from_rgb(0xc7, 0xdd, 0xf0),
+        // Pale blue menu bar with dark blue text.
+        title_bg: Color32::from_rgb(0xd6, 0xe8, 0xf5),
+        title_text: Color32::from_rgb(0x10, 0x2a, 0x3f),
+        title_button_hover: Color32::from_rgb(0xbf, 0xd8, 0xec),
+        title_button_active: Color32::from_rgb(0x9f, 0xc2, 0xde),
+        title_border: Color32::from_rgb(0x6e, 0x93, 0xb4),
+        menubar_text: Color32::from_rgb(0x10, 0x2a, 0x3f),
         // Buttons darker than the pale panels in light mode too.
-        button_bg: Color32::from_rgb(0xc9, 0xdc, 0xef),
-        button_hover: Color32::from_rgb(0xb1, 0xcb, 0xe6),
-        button_active: Color32::from_rgb(0x97, 0xb8, 0xdd),
+        button_bg: Color32::from_rgb(0xb9, 0xd4, 0xea),
+        button_hover: Color32::from_rgb(0x9f, 0xc2, 0xde),
+        button_active: Color32::from_rgb(0x7f, 0xaf, 0xdb),
     })
 }
 
@@ -1456,6 +1439,15 @@ fn default_preset_rows() -> Vec<PresetRow> {
         pf("LPCM 7.1 Surround 24-bit 96 kHz", 2, "WAV Audio", "-", "-", "18432 kbps", VBR_MAX, "LPCM Lossless (Blu-ray)", "7.1 Surround", 0, 96000),
         pf("WAV Audio", 2, "WAV Audio", "-", "-", "1536 kbps", VBR_HI, "WAV PCM 16-bit", "Stereo (2.0)", 0, 48000),
         pf("AIFF 24-bit Stereo", 2, "AIFF Audio", "-", "-", "2304 kbps", VBR_MAX, "AIFF PCM", "Stereo (2.0)", 0, 48000),
+        // ---- Dolby Atmos: height-object sound, second in the
+        // browser as in the person's attached picture. ----
+        g("Dolby Atmos", 1, false),
+        pf("Dolby Atmos Streaming MP4 (5.1.4)", 2, "Atmos MP4 (E-AC-3 JOC)", "1920x1080", "25 fps", "12000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 5.1.4", 768, 48000),
+        pf("Dolby Atmos Streaming MP4 (7.1.4)", 2, "Atmos MP4 (E-AC-3 JOC)", "3840x2160", "23.976 fps", "20000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 7.1.4", 768, 48000),
+        pf("Dolby Atmos Music MP4", 2, "Atmos MP4 (E-AC-3 JOC)", "1920x1080", "25 fps", "12000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 5.1.4", 768, 48000),
+        pf("Dolby Atmos MKV TrueHD (7.1.4)", 2, "Atmos MKV (TrueHD)", "1920x1080", "23.976 fps", "25000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 7.1.4", 0, 48000),
+        pf("Dolby Atmos MKV TrueHD (9.1.6)", 2, "Atmos MKV (TrueHD)", "3840x2160", "23.976 fps", "45000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 9.1.6", 0, 48000),
+        pf("Blu-ray UHD Dolby Atmos TrueHD", 2, "Blu-ray UHD 4K", "3840x2160", "23.976 fps", "60000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 7.1.4", 0, 48000),
         g("Broadcast", 1, false),
         pf("H.264 Broadcast HD 1080p", 2, "H.264", "1920x1080", "25 fps", "20000 kbps", TGT, "AAC", "Stereo (2.0)", 256, 48000),
         pf("H.264 Broadcast HD 1080i", 2, "H.264", "1920x1080", "25 fps", "20000 kbps", TGT2, "AAC", "5.1 Surround", 384, 48000),
@@ -1468,6 +1460,17 @@ fn default_preset_rows() -> Vec<PresetRow> {
         pf("Apple ProRes 422 HQ", 2, "Apple ProRes", "1920x1080", "25 fps", "-", VBR_HI, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
         pf("DNxHR HQ", 2, "DNxHR (MOV)", "1920x1080", "25 fps", "-", VBR_HI, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
         pf("H.265 Camera 4K", 2, "H.265 (HEVC)", "3840x2160", "25 fps", "45000 kbps", TGT, "AAC", "Stereo (2.0)", 320, 48000),
+        // ---- MTS / AVCHD camera files (.mts) and transport streams,
+        // fifth in the browser as in the person's attached picture. ----
+        g("MTS & AVCHD", 1, false),
+        pf("MTS AVCHD 1080p50 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "50 fps", "24000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("MTS AVCHD 1080i60 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "29.97 fps", "24000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("MTS AVCHD 720p (AC-3 stereo)", 2, "MTS (AVCHD)", "1280x720", "50 fps", "16000 kbps", TGT, "AC-3 (Dolby Digital)", "Stereo (2.0)", 256, 48000),
+        pf("M2TS Transport Stream 1080p", 2, "M2TS Transport Stream", "1920x1080", "23.976 fps", "40000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000),
+        pf("MTS AVCHD 1080p25 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "25 fps", "20000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("MTS AVCHD 1080p Match Source (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "var. fps", "-", "Match Source", "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("Remux MTS to MKV (stream copy)", 2, "MKV (Matroska)", "1920x1080", "25 fps", "-", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000),
+        pf("Remux MTS to MP4 (stream copy)", 2, "H.264", "1920x1080", "25 fps", "-", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000),
         g("Devices", 1, false),
         p("Apple iPhone 1080p", 2, "H.264", "1920x1080", "25 fps", "10000 kbps"),
         pf("Apple iPhone 4K HEVC", 2, "H.265 (HEVC)", "3840x2160", "25 fps", "22000 kbps", TGT, "AAC", "Stereo (2.0)", 256, 48000),
@@ -1529,33 +1532,14 @@ fn default_preset_rows() -> Vec<PresetRow> {
         p("Match Source Attributes (High Quality)", 2, "F4V", "1024x768", "var. fps", "3000 kbps"),
         p("Match Source Attributes (High Quality)", 2, "FLV", "1024x768", "var. fps", "-"),
         p("Match Source Attributes (Medium Quality)", 2, "F4V", "1024x768", "var. fps", "1500 kbps"),
-        // ---- MTS / AVCHD camera files (.mts), transport streams and
-        // M2V elementary video: listed after the groups shown in the
+        // ---- M2V elementary video, after the groups shown in the
         // captured window, still one click away in the same browser. ----
-        g("MTS & AVCHD", 1, false),
-        pf("MTS AVCHD 1080p50 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "50 fps", "24000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
-        pf("MTS AVCHD 1080i60 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "29.97 fps", "24000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
-        pf("MTS AVCHD 720p (AC-3 stereo)", 2, "MTS (AVCHD)", "1280x720", "50 fps", "16000 kbps", TGT, "AC-3 (Dolby Digital)", "Stereo (2.0)", 256, 48000),
-        pf("M2TS Transport Stream 1080p", 2, "M2TS Transport Stream", "1920x1080", "23.976 fps", "40000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000),
-        pf("MTS AVCHD 1080p25 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "25 fps", "20000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
-        pf("MTS AVCHD 1080p Match Source (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "var. fps", "-", "Match Source", "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
-        pf("Remux MTS to MKV (stream copy)", 2, "MKV (Matroska)", "1920x1080", "25 fps", "-", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000),
-        pf("Remux MTS to MP4 (stream copy)", 2, "H.264", "1920x1080", "25 fps", "-", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000),
         g("M2V (MPEG-2 Video)", 1, false),
         pf("M2V DVD PAL 720x576", 2, "M2V (MPEG-2 Video)", "720x576", "25 fps", "8000 kbps", TGT2, "AAC", "Stereo (2.0)", 0, 48000),
         pf("M2V DVD NTSC 720x480", 2, "M2V (MPEG-2 Video)", "720x480", "29.97 fps", "8000 kbps", TGT2, "AAC", "Stereo (2.0)", 0, 48000),
         pf("M2V Broadcast SD PAL", 2, "M2V (MPEG-2 Video)", "720x576", "25 fps", "12000 kbps", TGT2, "AAC", "Stereo (2.0)", 0, 48000),
         pf("M2V Broadcast HD 1080i", 2, "M2V (MPEG-2 Video)", "1920x1080", "29.97 fps", "20000 kbps", TGT2, "AAC", "Stereo (2.0)", 0, 48000),
         pf("M2V Highest Quality (VBR)", 2, "M2V (MPEG-2 Video)", "1920x1080", "25 fps", "-", VBR_MAX, "AAC", "Stereo (2.0)", 0, 48000),
-        // ---- Dolby Atmos: height-object sound, listed with the
-        // extra groups at the end of the browser. ----
-        g("Dolby Atmos", 1, false),
-        pf("Dolby Atmos Streaming MP4 (5.1.4)", 2, "Atmos MP4 (E-AC-3 JOC)", "1920x1080", "25 fps", "12000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 5.1.4", 768, 48000),
-        pf("Dolby Atmos Streaming MP4 (7.1.4)", 2, "Atmos MP4 (E-AC-3 JOC)", "3840x2160", "23.976 fps", "20000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 7.1.4", 768, 48000),
-        pf("Dolby Atmos Music MP4", 2, "Atmos MP4 (E-AC-3 JOC)", "1920x1080", "25 fps", "12000 kbps", TGT, "Dolby Atmos (E-AC-3 JOC)", "Atmos 5.1.4", 768, 48000),
-        pf("Dolby Atmos MKV TrueHD (7.1.4)", 2, "Atmos MKV (TrueHD)", "1920x1080", "23.976 fps", "25000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 7.1.4", 0, 48000),
-        pf("Dolby Atmos MKV TrueHD (9.1.6)", 2, "Atmos MKV (TrueHD)", "3840x2160", "23.976 fps", "45000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 9.1.6", 0, 48000),
-        pf("Blu-ray UHD Dolby Atmos TrueHD", 2, "Blu-ray UHD 4K", "3840x2160", "23.976 fps", "60000 kbps", TGT2, "Dolby Atmos (TrueHD, copy from source)", "Atmos 7.1.4", 0, 48000),
     ]
 }
 
@@ -1747,12 +1731,63 @@ struct App {
     bd: bd::ui::BdDialogState,
     gui_lang: String,
     gui_lang_search: String,
+
+    /// Interface & text size (1.0 = 100%, the size in the pictures).
+    /// Applied with egui's zoom factor, so panels, controls, spacing
+    /// AND every font grow/shrink together. Remembered in
+    /// `gui-scale.txt` next to the program (see `initial_ui_scale`).
+    ui_scale: f32,
 }
 
 const LANGUAGES_KNOWN: &[&str] = &["aa","ab","ae","af","ak","am","an","ar","as","av","ay","az","ba","be","bg","bh","bi","bm","bn","bo","br","bs","ca","ce","ch","co","cr","cs","cu","cv","cy","da","de","dv","dz","ee","el","en","eo","es","et","eu","fa","ff","fi","fj","fo","fr","fy","ga","gd","gl","gn","gu","gv","ha","he","hi","ho","hr","ht","hu","hy","hz","ia","id","ie","ig","ii","ik","io","is","it","iu","ja","jv","ka","kg","ki","kj","kk","kl","km","kn","ko","kr","ks","ku","kv","kw","ky","la","lb","lg","li","ln","lo","lt","lu","lv","mg","mh","mi","mk","ml","mn","mr","ms","mt","my","na","nb","nd","ne","ng","nl","nn","no","nr","nv","ny","oc","oj","om","or","os","pa","pi","pl","ps","pt","qu","rm","rn","ro","ru","rw","sa","sc","sd","se","sg","si","sk","sl","sm","sn","so","sq","sr","ss","st","su","sv","sw","ta","te","tg","th","ti","tk","tl","tn","to","tr","ts","tt","ty","ug","uk","ur","uz","ve","vi","wa","wo","xh","yi","yo","za","zh","zu"];
 
 impl App {
     fn t(&self, en: &'static str) -> &'static str { i18n::tr(&self.gui_lang, en) }
+
+    /// The searchable language list, shown both in Help and in the
+    /// menu-bar language picker (the drop-down at the right of the
+    /// menu bar in the person's attached picture).
+    fn language_picker(&mut self, ui: &mut egui::Ui) {
+        let mut picked: Option<String> = None;
+        let lang_hint = self.t("Search languages");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.gui_lang_search)
+                .desired_width(250.0)
+                .hint_text(lang_hint),
+        );
+        let query = self.gui_lang_search.trim().to_lowercase();
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for lang in i18n::LANGUAGES {
+                    if !query.is_empty()
+                        && !lang.english.to_lowercase().contains(&query)
+                        && !lang.native.to_lowercase().contains(&query)
+                        && !lang.code.contains(&query)
+                    {
+                        continue;
+                    }
+                    let label = if lang.native == lang.english {
+                        format!("{} ({})", lang.english, lang.code)
+                    } else {
+                        format!("{} \u{2014} {} ({})", lang.native, lang.english, lang.code)
+                    };
+                    if ui
+                        .selectable_label(self.gui_lang == lang.code, label)
+                        .clicked()
+                    {
+                        picked = Some(lang.code.to_string());
+                    }
+                }
+            });
+        if let Some(code) = picked {
+            let _ = std::fs::write(gui_language_file(), &code);
+            self.gui_lang = code;
+            self.gui_lang_search.clear();
+            ui.close_menu();
+        }
+    }
     fn new(screenshot_path: Option<PathBuf>, test_browse: bool, test_settings: bool, test_presets: bool, test_atmos: bool, test_disc: bool, test_splitter: bool, test_demux: bool, test_about: bool, test_bd: bool, test_ffmpeg_install: bool) -> Self {
         let ffmpeg_path = find_tool("ffmpeg");
         let ffmpeg_available = ffmpeg_path.is_some();
@@ -1798,6 +1833,7 @@ impl App {
             use_gpu: true,
             gpu_engine: "Auto".into(),
         };
+        let is_screenshot_mode = screenshot_path.is_some();
         let mut app = Self {
             frame_count: 0,
             screenshot_path,
@@ -1953,7 +1989,10 @@ impl App {
             bd: bd::ui::BdDialogState::default(),
             gui_lang: initial_gui_lang(),
             gui_lang_search: String::new(),
+            ui_scale: initial_ui_scale(is_screenshot_mode),
         };
+        // Opening state like the original capture: no preset row is
+        // highlighted until the person clicks one.
         if test_browse {
             app.browse_mode = 0;
             app.browse_current = std::env::var("MEDIA_ENCODER_BROWSE_DIR")
@@ -2106,7 +2145,7 @@ impl App {
         }
         if test_presets {
             for row in app.preset_rows.iter_mut() {
-                if row.name == "Blu-ray" || row.name == "DVD" {
+                if row.name == "Blu-ray" || row.name == "DVD" || row.name == "DVD & Blu-ray" {
                     row.expanded = true;
                 }
             }
@@ -7973,6 +8012,177 @@ fn initial_gui_lang() -> String {
     "en".to_string()
 }
 
+// ---------- interface & text size (scalable GUI) ----------
+
+/// One-step sizes offered for the interface & text size, from
+/// comfortable-on-a-big-screen-small to large-and-easy-to-read.
+const UI_SCALE_STEPS: &[f32] = &[0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.5, 1.75, 2.0];
+
+/// Quick-pick percentages shown as buttons.
+const UI_SCALE_PRESETS: &[f32] = &[0.8, 1.0, 1.25, 1.5, 1.75];
+
+fn clamp_ui_scale(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.75, 2.0)
+    } else {
+        1.0
+    }
+}
+
+fn ui_scale_file() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("gui-scale.txt");
+        }
+    }
+    PathBuf::from("gui-scale.txt")
+}
+
+/// The starting size: an explicit `MEDIA_ENCODER_UI_SCALE` wins
+/// (used for previews); a normal start reads the remembered choice
+/// from `gui-scale.txt`; screenshot previews always start at the
+/// standard 100% so the picture matches the reference size.
+fn initial_ui_scale(screenshot_mode: bool) -> f32 {
+    if let Ok(v) = std::env::var("MEDIA_ENCODER_UI_SCALE") {
+        if let Ok(parsed) = v.trim().parse::<f32>() {
+            return clamp_ui_scale(parsed);
+        }
+    }
+    if screenshot_mode {
+        return 1.0;
+    }
+    if let Ok(v) = std::fs::read_to_string(ui_scale_file()) {
+        if let Ok(parsed) = v.trim().parse::<f32>() {
+            return clamp_ui_scale(parsed);
+        }
+    }
+    1.0
+}
+
+fn save_ui_scale(scale: f32) {
+    let _ = std::fs::write(ui_scale_file(), format!("{:.3}", clamp_ui_scale(scale)));
+}
+
+/// The nearest offered size above `v` (or the largest when at the top).
+fn next_ui_scale_up(v: f32) -> f32 {
+    UI_SCALE_STEPS
+        .iter()
+        .copied()
+        .find(|s| *s > v + 0.001)
+        .unwrap_or(UI_SCALE_STEPS[UI_SCALE_STEPS.len() - 1])
+}
+
+/// The nearest offered size below `v` (or the smallest when at the bottom).
+fn next_ui_scale_down(v: f32) -> f32 {
+    UI_SCALE_STEPS
+        .iter()
+        .copied()
+        .rev()
+        .find(|s| *s < v - 0.001)
+        .unwrap_or(UI_SCALE_STEPS[0])
+}
+
+impl App {
+    /// Apply the chosen size to the whole window. egui's zoom factor
+    /// multiplies the display's own pixels-per-point, so everything
+    /// scales together — panels, buttons, spacing and, importantly,
+    /// every font (the font atlas is rebuilt at the new size, so text
+    /// stays crisp instead of being stretched).
+    fn apply_ui_scale(&self, ctx: &egui::Context) {
+        let scale = clamp_ui_scale(self.ui_scale);
+        if (ctx.zoom_factor() - scale).abs() > 0.001 {
+            // Standard zoom behaviour: the window keeps its physical
+            // size and shows less (at 150%) or more (at 80%) of the
+            // interface — widen the window for more room, panels
+            // follow by their splitter fractions.
+            ctx.set_zoom_factor(scale);
+        }
+    }
+
+    /// Set a new size and remember it for the next visit (preview
+    /// screenshots don't overwrite the remembered choice).
+    fn set_ui_scale(&mut self, scale: f32) {
+        self.ui_scale = clamp_ui_scale(scale);
+        if self.screenshot_path.is_none()
+            && std::env::var_os("MEDIA_ENCODER_UI_SCALE").is_none()
+        {
+            save_ui_scale(self.ui_scale);
+        }
+    }
+
+    /// The size controls themselves: a slider, quick percentage
+    /// buttons and smaller/larger/reset buttons. Used in the Window
+    /// menu and in the menu-bar size button so both stay in sync.
+    fn ui_scale_controls(&mut self, ui: &mut egui::Ui) {
+        let percent = (clamp_ui_scale(self.ui_scale) * 100.0).round() as i32;
+        ui.label(
+            egui::RichText::new(format!("Interface & text size: {percent}%")).strong(),
+        );
+        ui.label("Text, buttons and panels grow together.");
+        let before = self.ui_scale;
+        let slider = egui::Slider::new(&mut self.ui_scale, 0.75..=2.0)
+            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0));
+        if ui.add(slider).changed() {
+            // Live while dragging: apply on the next frame via
+            // `apply_ui_scale`, and remember the resting value below.
+            self.ui_scale = clamp_ui_scale(self.ui_scale);
+            if (self.ui_scale - before).abs() > 0.001 {
+                self.set_ui_scale(self.ui_scale);
+            }
+        }
+        ui.horizontal(|ui| {
+            let cur = clamp_ui_scale(self.ui_scale);
+            if ui.button("A\u{2212} Smaller").clicked() {
+                let v = next_ui_scale_down(cur);
+                self.set_ui_scale(v);
+            }
+            if ui.button("A+ Larger").clicked() {
+                let v = next_ui_scale_up(cur);
+                self.set_ui_scale(v);
+            }
+            if ui.button("Reset 100%").clicked() {
+                self.set_ui_scale(1.0);
+            }
+        });
+        ui.horizontal(|ui| {
+            for p in UI_SCALE_PRESETS {
+                let label = format!("{:.0}%", p * 100.0);
+                let selected = (clamp_ui_scale(self.ui_scale) - p).abs() < 0.006;
+                if ui.selectable_label(selected, label).clicked() {
+                    self.set_ui_scale(*p);
+                }
+            }
+        });
+        ui.label("Shortcut: Ctrl+= larger, Ctrl+- smaller, Ctrl+0 reset.");
+    }
+
+    /// Ctrl+= / Ctrl+- / Ctrl+0 keyboard zooming, like most apps.
+    fn handle_ui_scale_keys(&mut self, ctx: &egui::Context) {
+        let (ctrl, zoom_in, zoom_out, reset) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.mac_cmd;
+            (
+                ctrl,
+                i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
+                i.key_pressed(egui::Key::Minus),
+                i.key_pressed(egui::Key::Num0),
+            )
+        });
+        if !ctrl {
+            return;
+        }
+        let cur = clamp_ui_scale(self.ui_scale);
+        if zoom_in {
+            let v = next_ui_scale_up(cur);
+            self.set_ui_scale(v);
+        } else if zoom_out {
+            let v = next_ui_scale_down(cur);
+            self.set_ui_scale(v);
+        } else if reset {
+            self.set_ui_scale(1.0);
+        }
+    }
+}
+
 fn load_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut names: Vec<String> = Vec::new();
@@ -8014,10 +8224,10 @@ fn main() -> eframe::Result<()> {
         // Standard OS title bar (system colours and buttons), matching the
         // OS light/dark theme just like any other Windows window.
         .with_decorations(true)
-        // Transparent window: the palette fills are drawn at 80% opacity
-        // (see UI_ALPHA), so let the desktop show through instead of an
-        // opaque clear colour.
-        .with_transparent(true)
+        // Solid window: every fill is fully opaque (see UI_ALPHA), so
+        // nothing from behind the window shows through (the retry
+        // picture showed the old see-through panels ghosting).
+        .with_transparent(false)
         // The person asked for the interface windows to be resizable:
         // the main window resizes from its edges (the panels inside it
         // follow, and can also be resized by their draggable dividers).
@@ -8061,6 +8271,10 @@ fn main() -> eframe::Result<()> {
             // over) them. Individual combos may set a wider width.
             style.spacing.combo_width = 220.0;
             cc.egui_ctx.set_style(style);
+            // Our own size shortcuts (Window menu) handle Ctrl+=/-/0
+            // and remember the choice; turn egui's built-in ones off
+            // so the two don't fight over the zoom factor.
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             load_system_fonts(&cc.egui_ctx);
             // No forced theme here: eframe has already applied the OS
             // light/dark theme, and the panels follow it via the palette.
@@ -8070,19 +8284,31 @@ fn main() -> eframe::Result<()> {
 }
 
 impl eframe::App for App {
-    /// The whole window is see-through, not just its dialogs: the window
-    /// background is fully transparent and every panel, menu bar, toolbar
-    /// and dialog paints its own 80% TARDIS-blue fill on top (see UI_ALPHA). eframe's
-    /// default clear colour is a mostly opaque dark grey, which made the
-    /// program's body look solid.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
+    /// Solid window: every panel, menu bar, toolbar and dialog paints
+    /// its own fully opaque fill (see UI_ALPHA); the clear colour only
+    /// shows in the thin gaps between panels, kept near-black like the
+    /// original window's panel gaps.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // Gaps between panels take the palette's background colour
+        // (deep blue in the dark look, pale blue in the light look).
+        let c = visuals.panel_fill;
+        [
+            c.r() as f32 / 255.0,
+            c.g() as f32 / 255.0,
+            c.b() as f32 / 255.0,
+            1.0,
+        ]
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let pal = active_palette(ctx);
         // Whole screen in TARDIS blue, dialogs and popups included.
         ctx.set_visuals(tardis_visuals(&pal));
+        // Scalable GUI: apply the chosen interface & text size (the
+        // zoom factor scales panels, controls, spacing and fonts
+        // together) and watch for its keyboard shortcuts.
+        self.apply_ui_scale(ctx);
+        self.handle_ui_scale_keys(ctx);
         // Re-check the Windows light/dark setting twice a second while
         // idle, so flipping it recolours the app straight away (the
         // palette is cached for 500ms; see windows_apps_use_light_theme).
@@ -8325,6 +8551,11 @@ impl eframe::App for App {
                         ui.checkbox(&mut self.show_presets, l_pres);
                         ui.checkbox(&mut self.show_watch, l_watch);
                         ui.checkbox(&mut self.show_path_mapping, l_path);
+                        ui.separator();
+                        // Scalable GUI: the whole interface and its
+                        // text grow/shrink together; the choice is
+                        // remembered for the next visit.
+                        self.ui_scale_controls(ui);
                     });
                     ui.menu_button(menu_text(self.t("Help")), |ui| {
                         if ui.button("Install FFmpeg...").clicked() {
@@ -8337,53 +8568,42 @@ impl eframe::App for App {
                             ui.close_menu();
                         }
                         ui.separator();
-                        // Interface language lives in this submenu, so the
-                        // menu bar itself stays just the five menus.
-                        let mut picked: Option<String> = None;
+                        // The same searchable language list also sits
+                        // in the menu-bar picker at the right.
                         ui.menu_button(self.t("Interface language"), |ui| {
-                            let lang_hint = self.t("Search languages");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.gui_lang_search)
-                                    .desired_width(250.0)
-                                    .hint_text(lang_hint),
-                            );
-                            let query = self.gui_lang_search.trim().to_lowercase();
-                            egui::ScrollArea::vertical()
-                                .max_height(320.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for lang in i18n::LANGUAGES {
-                                        if !query.is_empty()
-                                            && !lang.english.to_lowercase().contains(&query)
-                                            && !lang.native.to_lowercase().contains(&query)
-                                            && !lang.code.contains(&query)
-                                        {
-                                            continue;
-                                        }
-                                        let label = if lang.native == lang.english {
-                                            format!("{} ({})", lang.english, lang.code)
-                                        } else {
-                                            format!("{} \u{2014} {} ({})", lang.native, lang.english, lang.code)
-                                        };
-                                        if ui
-                                            .selectable_label(self.gui_lang == lang.code, label)
-                                            .clicked()
-                                        {
-                                            picked = Some(lang.code.to_string());
-                                        }
-                                    }
-                                });
+                            self.language_picker(ui);
                         });
-                        if let Some(code) = picked {
-                            let _ = std::fs::write(gui_language_file(), &code);
-                            self.gui_lang = code;
-                            self.gui_lang_search.clear();
-                            ui.close_menu();
-                        }
                         if ui.button(self.t("About ChimeraCraft...")).clicked() {
                             self.about_open = true;
                             ui.close_menu();
                         }
+                    });
+                    // Language picker at the right of the menu bar,
+                    // labelled with the current language as in the
+                    // person's attached picture ("English (en)").
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let code = if self.gui_lang.is_empty() { "en" } else { self.gui_lang.as_str() };
+                        let (english, _native) = i18n::language_name(code);
+                        let label = format!("{} ({}) \u{25bc}", english, code);
+                        ui.menu_button(
+                            egui::RichText::new(label).size(12.5).color(pal.menubar_text),
+                            |ui| {
+                                self.language_picker(ui);
+                            },
+                        );
+                        // Interface & text size at a glance (same
+                        // controls as the Window menu), so the size
+                        // can be changed without hunting through menus.
+                        let scale_label = format!(
+                            "{}% \u{25bc}",
+                            (clamp_ui_scale(self.ui_scale) * 100.0).round() as i32
+                        );
+                        ui.menu_button(
+                            egui::RichText::new(scale_label).size(12.5).color(pal.menubar_text),
+                            |ui| {
+                                self.ui_scale_controls(ui);
+                            },
+                        );
                     });
                 });
             });
@@ -8514,12 +8734,40 @@ impl eframe::App for App {
                         if toolbar_button(ui, "⧉", "Duplicate the selected source", self.selected_job.is_some(), &pal).clicked() {
                             self.duplicate_selected_job();
                         }
-                        // Browse / Search / Muxer / Blu-ray live in the
-                        // File menu, keeping this toolbar to the four
-                        // small icons shown in the captured window.
+                        // Labelled actions, as in the person's attached
+                        // picture: Duplicate, Browse, Search, Muxer and
+                        // Blu-ray all live right in this toolbar, with the
+                        // queue filter box after them. On a narrow window
+                        // they give way to the icon-only toolbar so the
+                        // GPU / Auto-Encode controls still fit.
+                        if content.width() > 760.0 {
+                            if toolbar_button(ui, self.t("Duplicate"), "Duplicate the selected source", self.selected_job.is_some(), &pal).clicked() {
+                                self.duplicate_selected_job();
+                            }
+                            if toolbar_button(ui, self.t("Browse Files..."), "Browse for files to encode", true, &pal).clicked() {
+                                self.open_browse(0);
+                            }
+                            if toolbar_button(ui, self.t("Search Files"), "Search for files to encode", true, &pal).clicked() {
+                                self.open_file_search();
+                            }
+                            if toolbar_button(ui, self.t("Muxer"), "Muxer (mux, split, join, demux)", true, &pal).clicked() {
+                                self.open_splitter();
+                            }
+                            if toolbar_button(ui, "Blu-ray", "Blu-ray Authoring", true, &pal).clicked() {
+                                self.bd.open = true;
+                            }
+                            let filter_w = (ui.available_width() - 340.0).clamp(56.0, 124.0);
+                            let filter_hint = self.t("Filter queue");
+                            ui.visuals_mut().extreme_bg_color = pal.tab_bg;
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.queue_filter)
+                                    .desired_width(filter_w)
+                                    .hint_text(filter_hint),
+                            );
+                        }
                         // spacer to the right side
                         let avail = ui.available_width();
-                        ui.add_space((avail - 430.0).max(0.0));
+                        ui.add_space((avail - 335.0).max(4.0));
                         // Graphics-card (GPU) encoding: the master
                         // switch for jobs added from now on, applied
                         // at once to everything already queued. The
@@ -8876,10 +9124,10 @@ impl eframe::App for App {
                         if toolbar_button(ui, "−", "Remove Preset", can_remove, &pal).clicked() {
                             self.remove_selected_preset();
                         }
-                        if toolbar_button(ui, "⧉", "Duplicate the selected preset", self.selected_preset.is_some(), &pal).clicked() {
+                        if toolbar_button(ui, self.t("Duplicate"), "Duplicate the selected preset", self.selected_preset.is_some(), &pal).clicked() {
                             self.add_custom_preset();
                         }
-                        if toolbar_button(ui, "↓", "Import Preset", true, &pal).clicked() {
+                        if toolbar_button(ui, self.t("Import"), "Import Preset", true, &pal).clicked() {
                             // no file picker: importing selects the first user area; kept as a visible affordance
                             self.focused_panel = 2;
                         }
@@ -8888,9 +9136,11 @@ impl eframe::App for App {
                         let search_w = (avail - 130.0).clamp(70.0, 260.0);
                         ui.add_space((avail - search_w - 105.0).max(0.0));
                         ui.visuals_mut().extreme_bg_color = pal.panel_bright;
+                        let preset_hint = self.t("Search presets");
                         ui.add(
                             egui::TextEdit::singleline(&mut self.preset_search)
-                                .desired_width(search_w),
+                                .desired_width(search_w)
+                                .hint_text(preset_hint),
                         )
                         .on_hover_text(self.t("Search presets"));
                         let can_apply = self
@@ -9003,9 +9253,22 @@ impl eframe::App for App {
                                         egui::pos2(rect.min.x + indent + 17.0, mid_y),
                                         Vec2::new(11.0, 11.0),
                                     );
-                                    // Small grey pictogram chip, like the
-                                    // monochrome icons in the captured window.
-                                    let chip_color = Color32::from_rgb(0x8a, 0x8a, 0x8a);
+                                    // Small coloured category chip, like
+                                    // the little group icons in the
+                                    // person's blue picture.
+                                    let chip_color = match row.name.as_str() {
+                                        "Audio Only" => Color32::from_rgb(0x8a, 0xa5, 0xb8),
+                                        "Dolby Atmos" => Color32::from_rgb(0xe8, 0xb9, 0x3c),
+                                        "Broadcast" => Color32::from_rgb(0xc1, 0x9a, 0x5b),
+                                        "Camera" => Color32::from_rgb(0x7f, 0xb0, 0x69),
+                                        "MTS & AVCHD" => Color32::from_rgb(0x8a, 0x9b, 0xa8),
+                                        "Devices" => Color32::from_rgb(0xa7, 0x8b, 0xba),
+                                        "DVD & Blu-ray" => Color32::from_rgb(0xd9, 0x7b, 0x5f),
+                                        "Image Sequence" => Color32::from_rgb(0x7f, 0xb3, 0xd5),
+                                        "Web Video" => Color32::from_rgb(0x3e, 0xc6, 0xa7),
+                                        "Flash" => Color32::from_rgb(0xd6, 0x5f, 0x5f),
+                                        _ => Color32::from_rgb(0x9a, 0xa3, 0xab),
+                                    };
                                     painter.rect_filled(chip, 2.0, chip_color);
                                     rect.min.x + indent + 33.0
                                 } else {
@@ -12166,56 +12429,76 @@ mod tests {
     }
 
     #[test]
-    fn dark_palette_is_blue_at_80_percent() {
-        // The dark (OS-dark) palette is the deep blue from the picture
-        // the person attached, darkened and at 80% opacity; the light
-        // (OS-light) palette is pale, also at 80%, with a pale menu bar.
+    fn dark_palette_is_solid_blue() {
+        // The dark (OS-dark) palette is the person's deep blue
+        // (panel #001c36), fully opaque, with a dark blue menu bar
+        // and pale text; the light (OS-light) palette is pale blue,
+        // also opaque. Blue really is blue: the blue channel leads.
         let d = dark_palette();
-        assert_eq!(d.panel, translucent(darkened_blue(Color32::from_rgb(0x00, 0x3b, 0x6f))), "dark panel {:?}", d.panel);
+        assert_eq!(d.panel, Color32::from_rgb(0x00, 0x1c, 0x36), "dark panel {:?}", d.panel);
         assert_eq!(d.panel.a(), UI_ALPHA, "dark panel alpha {:?}", d.panel);
         assert_eq!(d.bg.a(), UI_ALPHA, "dark bg alpha {:?}", d.bg);
         assert_eq!(d.title_bg.a(), UI_ALPHA, "dark title alpha {:?}", d.title_bg);
-        assert!(d.panel.b() > d.panel.r() + 20, "dark panel is blue {:?}", d.panel);
+        assert!(d.panel.b() > d.panel.g() && d.panel.g() > d.panel.r(), "dark panel is blue {:?}", d.panel);
+        assert!(d.title_bg.b() > 20 && d.title_bg.r() < 30, "dark menu bar is dark blue {:?}", d.title_bg);
+        assert!(d.menubar_text.r() > 200, "dark menu text is pale {:?}", d.menubar_text);
         let l = light_palette();
-        assert!(l.bg.b() >= l.bg.r() && l.panel.b() >= l.panel.r(), "light bg {:?}", l.bg);
         assert_eq!(l.panel.a(), UI_ALPHA, "light panel alpha {:?}", l.panel);
         assert!(l.panel.r() > 200, "light panel is pale {:?}", l.panel);
-        assert!(l.title_bg.r() > 200, "light menu bar is pale {:?}", l.title_bg);
+        assert!(l.panel.b() > l.panel.r(), "light panel is pale blue {:?}", l.panel);
+        assert!(l.title_bg.r() > 180, "light menu bar is pale {:?}", l.title_bg);
         assert!(l.title_text.r() < 60, "light menu text is dark {:?}", l.title_text);
     }
 
     #[test]
-    fn dark_blue_darkens_light_stays_pale_black_outlines() {
-        // The dark palette's blues darken by the two 30% steps and a
-        // further 20% step; the light palette is NOT darkened (only
-        // its opacity is set to 80%), so it stays pale. Outlines are
-        // black in both, white links in dark, dark links in light.
-        assert_eq!(BLUE_AFTER_DARKENING, 0.49 * 0.80);
+    fn blue_palettes_values_and_gold_outlines() {
+        // The blue palettes below are already the exact on-screen
+        // values (factor 1.0, fully opaque). The focused-panel
+        // outline is the original's gold in both looks; links are
+        // gold too, darkened in the light look to stay readable.
+        assert_eq!(BLUE_AFTER_DARKENING, 1.0);
         let s = darkened_blue(Color32::from_rgb(100, 200, 240));
-        assert_eq!((s.r(), s.g(), s.b()), (39, 78, 94));
-        assert_eq!(s.a(), 255, "darkening keeps the colour's own opacity");
+        assert_eq!((s.r(), s.g(), s.b()), (100, 200, 240));
+        assert_eq!(s.a(), 255, "scaling keeps the colour's own opacity");
         let d = dark_palette();
-        assert_eq!(d.panel, translucent(darkened_blue(Color32::from_rgb(0x00, 0x3b, 0x6f))), "dark panel {:?}", d.panel);
-        assert_eq!(d.button_bg, translucent(darkened_blue(Color32::from_rgb(0x00, 0x24, 0x44))), "dark button {:?}", d.button_bg);
-        assert_eq!(d.focus_border, Color32::BLACK);
-        assert_eq!(d.link, Color32::WHITE);
-        assert_eq!(d.text, Color32::from_rgb(0xea, 0xf4, 0xff));
+        assert_eq!(d.panel, Color32::from_rgb(0x00, 0x1c, 0x36), "dark panel {:?}", d.panel);
+        assert_eq!(d.button_bg, Color32::from_rgb(0x00, 0x14, 0x28), "dark button {:?}", d.button_bg);
+        assert_eq!(d.focus_border, Color32::from_rgb(0xb8, 0x8a, 0x1e));
+        assert_eq!(d.link, Color32::from_rgb(0xd9, 0xa4, 0x41));
+        assert_eq!(d.text, Color32::from_rgb(0xd9, 0xe8, 0xf4));
         let l = light_palette();
-        assert_eq!(l.panel, translucent(Color32::from_rgb(0xef, 0xf5, 0xfb)), "light panel {:?}", l.panel);
-        assert_eq!(l.focus_border, Color32::BLACK);
+        assert_eq!(l.panel, Color32::from_rgb(0xea, 0xf3, 0xfa), "light panel {:?}", l.panel);
+        assert_eq!(l.focus_border, Color32::from_rgb(0xa6, 0x7c, 0x00));
+    }
+
+    #[test]
+    fn ui_scale_steps_and_clamping() {
+        // Scalable GUI: sizes step through the offered steps, stay
+        // inside 75%..200%, and nonsense falls back to 100%.
+        assert_eq!(clamp_ui_scale(1.0), 1.0);
+        assert_eq!(clamp_ui_scale(0.1), 0.75);
+        assert_eq!(clamp_ui_scale(9.0), 2.0);
+        assert_eq!(clamp_ui_scale(f32::NAN), 1.0);
+        assert_eq!(next_ui_scale_up(1.0), 1.1);
+        assert_eq!(next_ui_scale_up(1.12), 1.25);
+        assert_eq!(next_ui_scale_up(2.0), 2.0);
+        assert_eq!(next_ui_scale_down(1.0), 0.9);
+        assert_eq!(next_ui_scale_down(1.12), 1.1);
+        assert_eq!(next_ui_scale_down(0.75), 0.75);
+        assert!(UI_SCALE_PRESETS.contains(&1.0), "100% is a quick pick");
+        assert!(UI_SCALE_PRESETS.contains(&1.5), "150% is a quick pick");
     }
 
     #[test]
     fn link_text_and_palette_follows_windows_theme() {
-        // White link text on the dark blue look (the person asked for
-        // the yellow text white), and the light look's dark text
-        // colour on pale panels (white would vanish there).
+        // Gold link text like the original queue links: bright gold
+        // on the dark grey look, dark gold on pale panels (bright
+        // gold would vanish there).
         let d = dark_palette();
-        assert_eq!(d.link, Color32::WHITE, "dark link text {:?}", d.link);
+        assert_eq!(d.link, Color32::from_rgb(0xd9, 0xa4, 0x41), "dark link text {:?}", d.link);
         let l = light_palette();
-        assert_eq!(l.link, l.text, "light link text {:?}", l.link);
-        assert_ne!(l.link, Color32::from_rgb(0xe2, 0xa6, 0x3c));
-        assert_ne!(l.link, Color32::from_rgb(0x8a, 0x5a, 0x00));
+        assert_eq!(l.link, Color32::from_rgb(0x7a, 0x52, 0x00), "light link text {:?}", l.link);
+        assert_ne!(l.link, d.link);
         // The dark flag follows the chosen look.
         assert!(palette_for_dark(true).dark);
         assert!(!palette_for_dark(false).dark);
@@ -12245,11 +12528,11 @@ mod tests {
     }
 
     #[test]
-    fn fills_are_80_percent_in_both_schemes() {
-        // The person asked for 80% opacity following the operating
-        // system's scheme: every large fill in BOTH palettes is at
-        // UI_ALPHA (204 = 80%), while text stays fully opaque.
-        assert_eq!(UI_ALPHA, 204);
+    fn fills_are_opaque_in_both_schemes() {
+        // The retry picture showed the old 80% see-through panels
+        // ghosting, so every large fill in BOTH palettes is now fully
+        // opaque (UI_ALPHA = 255), while text stays fully opaque too.
+        assert_eq!(UI_ALPHA, 255);
         let d = dark_palette();
         assert_eq!(d.panel.a(), UI_ALPHA, "dark panel {:?}", d.panel);
         assert_eq!(d.bg.a(), UI_ALPHA, "dark bg {:?}", d.bg);
@@ -12268,7 +12551,7 @@ mod tests {
         assert!(l.button_bg.b() < l.panel.b(), "light button {:?} panel {:?}", l.button_bg, l.panel);
         // The two schemes really are different looks: dark OS = dark
         // panels, light OS = pale panels.
-        assert!(d.panel.r() < 40 && l.panel.r() > 200, "dark {:?} vs light {:?}", d.panel, l.panel);
+        assert!(d.panel.r() == 0x00 && d.panel.b() == 0x36 && l.panel.r() > 200, "dark blue {:?} vs light blue {:?}", d.panel, l.panel);
     }
 
     #[test]
