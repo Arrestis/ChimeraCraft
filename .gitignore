@@ -13,3 +13,4 @@ test-*.txt
 arm-check.txt
 .DS_Store
 Thumbs.db
+*.msi

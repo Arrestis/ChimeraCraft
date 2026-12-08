@@ -59,6 +59,10 @@ struct Args {
     /// Open the Blu-ray Authoring window on start (for screenshots/tests).
     #[arg(long, hide = true)]
     test_bd: bool,
+
+    /// Open the Install FFmpeg window on start (for screenshots/tests).
+    #[arg(long, hide = true)]
+    test_ffmpeg_install: bool,
 }
 
 // ---------- colours ----------
@@ -606,7 +610,7 @@ fn extension_category(path: &Path) -> u8 {
         .unwrap_or_default();
     let video = [
         "mp4", "mov", "mkv", "avi", "wmv", "flv", "f4v", "mpg", "mpeg", "m2ts", "mts", "m4v",
-        "webm", "3gp", "ts", "vob", "rmvb",
+        "m2v", "webm", "3gp", "ts", "vob", "rmvb",
     ];
     let audio = [
         "mp3", "wav", "aac", "m4a", "flac", "ogg", "opus", "aif", "aiff", "wma", "mid", "midi",
@@ -851,7 +855,7 @@ fn run_file_search(
     }
 }
 
-const FORMATS: [&str; 33] = [
+const FORMATS: [&str; 34] = [
     "H.264 (Legacy)",
     "H.264",
     "Atmos MP4 (E-AC-3 JOC)",
@@ -866,6 +870,7 @@ const FORMATS: [&str; 33] = [
     "DNxHR (MOV)",
     "MPEG-2 DVD",
     "MPEG-2 Broadcast",
+    "M2V (MPEG-2 Video)",
     "Blu-ray",
     "Blu-ray UHD 4K",
     "AVCHD",
@@ -999,6 +1004,11 @@ fn default_audio_for_format(format: &str) -> (String, String, u32, u32) {
         ("Dolby Atmos (E-AC-3 JOC)".into(), "Atmos 5.1.4".into(), 768, 48000)
     } else if f.contains("blu-ray uhd") || f.contains("uhd") {
         ("TrueHD Lossless (copy from source)".into(), "5.1 Surround".into(), 0, 48000)
+    } else if f.contains("m2v") {
+        // .m2v is a video-only MPEG-2 elementary stream: it has no
+        // sound track at all. The returned values are only placeholders
+        // for the (dropped) audio controls; encodes always pass -an.
+        ("AAC".into(), "Stereo (2.0)".into(), 0, 48000)
     } else if f.contains("m2ts") {
         // Blu-ray-style transport stream files (.m2ts).
         ("AC-3 (Dolby Digital)".into(), "5.1 Surround".into(), 640, 48000)
@@ -1066,12 +1076,22 @@ fn is_ts_format(format: &str) -> bool {
     f.contains("mts") || f.contains("m2ts") || f.contains("avchd") || f.contains("blu-ray")
 }
 
+/// True for .m2v outputs: a raw MPEG-2 video elementary stream (used
+/// for DVD/Blu-ray authoring, where the sound is supplied as a separate
+/// file). There is nowhere in an .m2v file to store sound, so encodes
+/// for this format are video-only.
+fn is_m2v_format(format: &str) -> bool {
+    format.to_lowercase().contains("m2v")
+}
+
 /// Short plain-English note about the limits players (and discs) impose,
 /// shown in Export Settings for disc formats. Uses standard published
 /// DVD / Blu-ray constraints, not values copied from the original.
 fn disc_limit_note(format: &str) -> Option<&'static str> {
     let f = format.to_lowercase();
-    if f.contains("uhd") {
+    if f.contains("m2v") {
+        Some("M2V is a video-only MPEG-2 elementary stream (.m2v), the picture file disc authoring programs (such as Encore) expect, with the sound supplied as a separate file. No sound is stored in an .m2v file, so the sound controls are ignored here - choose MPEG-2 DVD or MPG instead if you want picture and sound in one file.")
+    } else if f.contains("uhd") {
         Some("UHD Blu-ray spec: 3840x2160 HEVC Main10 (10-bit), video up to 82,000 kbps, video+sound up to about 128,000 kbps, files end in .m2ts (BD-50/66/100). Sound is usually TrueHD or DTS-HD copied from the source. These limits are applied for you.")
     } else if f.contains("blu-ray") || f.contains("m2ts transport") {
         Some("Blu-ray spec: H.264 up to 40,000 kbps video, video+sound up to 48,000 kbps, at 1920x1080 / 1280x720 / 720x576 / 720x480, files end in .m2ts. These limits are applied for you.")
@@ -1132,6 +1152,10 @@ fn format_ext(format: &str) -> &'static str {
         "mkv"
     } else if f.contains("av1") {
         "mp4"
+    } else if f.contains("m2v") {
+        // MPEG-2 elementary video streams keep their .m2v ending (the
+        // same picture in a programme stream would be .mpg instead).
+        "m2v"
     } else if f.contains("m2ts transport") {
         "m2ts"
     } else if f.contains("mts (") || f == "mts" {
@@ -1355,8 +1379,17 @@ fn default_preset_rows() -> Vec<PresetRow> {
         pf("MTS AVCHD 1080i60 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "29.97 fps", "24000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
         pf("MTS AVCHD 720p (AC-3 stereo)", 2, "MTS (AVCHD)", "1280x720", "50 fps", "16000 kbps", TGT, "AC-3 (Dolby Digital)", "Stereo (2.0)", 256, 48000),
         pf("M2TS Transport Stream 1080p", 2, "M2TS Transport Stream", "1920x1080", "23.976 fps", "40000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000),
+        pf("MTS AVCHD 1080p25 (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "25 fps", "20000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
+        pf("MTS AVCHD 1080p Match Source (AC-3)", 2, "MTS (AVCHD)", "1920x1080", "var. fps", "-", "Match Source", "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000),
         pf("Remux MTS to MKV (stream copy)", 2, "MKV (Matroska)", "1920x1080", "25 fps", "-", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000),
         pf("Remux MTS to MP4 (stream copy)", 2, "H.264", "1920x1080", "25 fps", "-", "Stream Copy (No Re-encode)", "Copy from source (unchanged)", "5.1 Surround", 0, 48000),
+        // ---- M2V: MPEG-2 elementary video (.m2v), video-only ----
+        g("M2V (MPEG-2 Video)", 1, false),
+        pf("M2V DVD PAL 720x576", 2, "M2V (MPEG-2 Video)", "720x576", "25 fps", "8000 kbps", TGT2, "AAC", "Stereo (2.0)", 0, 48000),
+        pf("M2V DVD NTSC 720x480", 2, "M2V (MPEG-2 Video)", "720x480", "29.97 fps", "8000 kbps", TGT2, "AAC", "Stereo (2.0)", 0, 48000),
+        pf("M2V Broadcast SD PAL", 2, "M2V (MPEG-2 Video)", "720x576", "25 fps", "12000 kbps", TGT2, "AAC", "Stereo (2.0)", 0, 48000),
+        pf("M2V Broadcast HD 1080i", 2, "M2V (MPEG-2 Video)", "1920x1080", "29.97 fps", "20000 kbps", TGT2, "AAC", "Stereo (2.0)", 0, 48000),
+        pf("M2V Highest Quality (VBR)", 2, "M2V (MPEG-2 Video)", "1920x1080", "25 fps", "-", VBR_MAX, "AAC", "Stereo (2.0)", 0, 48000),
         g("Devices", 1, false),
         p("Apple iPhone 1080p", 2, "H.264", "1920x1080", "25 fps", "10000 kbps"),
         pf("Apple iPhone 4K HEVC", 2, "H.265 (HEVC)", "3840x2160", "25 fps", "22000 kbps", TGT, "AAC", "Stereo (2.0)", 256, 48000),
@@ -1523,6 +1556,13 @@ struct App {
 
     about_open: bool,
 
+    // "Install FFmpeg" window (Help menu): install status + the
+    // one-click installer thread's result channel.
+    ffmpeg_install_open: bool,
+    ffmpeg_install_status: String,
+    ffmpeg_install_running: bool,
+    ffmpeg_install_rx: Option<mpsc::Receiver<String>>,
+
     // file search (find files on the computer to encode)
     search_open: bool,
     search_folder: String,
@@ -1594,7 +1634,7 @@ const LANGUAGES_KNOWN: &[&str] = &["aa","ab","ae","af","ak","am","an","ar","as",
 
 impl App {
     fn t(&self, en: &'static str) -> &'static str { i18n::tr(&self.gui_lang, en) }
-    fn new(screenshot_path: Option<PathBuf>, test_browse: bool, test_settings: bool, test_presets: bool, test_atmos: bool, test_disc: bool, test_splitter: bool, test_demux: bool, test_about: bool, test_bd: bool) -> Self {
+    fn new(screenshot_path: Option<PathBuf>, test_browse: bool, test_settings: bool, test_presets: bool, test_atmos: bool, test_disc: bool, test_splitter: bool, test_demux: bool, test_about: bool, test_bd: bool, test_ffmpeg_install: bool) -> Self {
         let ffmpeg_path = find_tool("ffmpeg");
         let ffmpeg_available = ffmpeg_path.is_some();
         let ffprobe_path = find_tool("ffprobe");
@@ -1711,6 +1751,10 @@ impl App {
             wf_output: String::new(),
             wf_error: String::new(),
             about_open: false,
+            ffmpeg_install_open: false,
+            ffmpeg_install_status: String::new(),
+            ffmpeg_install_running: false,
+            ffmpeg_install_rx: None,
             search_open: false,
             search_folder: default_search_folder(),
             search_text: String::new(),
@@ -1932,6 +1976,9 @@ impl App {
         if test_bd {
             app.bd.open = true;
         }
+        if test_ffmpeg_install {
+            app.ffmpeg_install_open = true;
+        }
         app
     }
 
@@ -1960,12 +2007,15 @@ impl App {
             (1920, 1080, 25000)
         } else if format.to_lowercase().contains("mts (") || format.to_lowercase().contains("avchd") {
             (1920, 1080, 24000)
+        } else if is_m2v_format(&format) {
+            (720, 576, 8000)
         } else if format.to_lowercase().contains("dvd") {
             (720, 576, 7000)
         } else {
             (1920, 1080, 8000)
         };
         let video_export = !is_audio_only_format(&format);
+        let audio_export = !is_m2v_format(&format);
         let split_disc_default = if format.to_lowercase().contains("uhd") {
             "UHD BD-100 (100 GB)".to_string()
         } else if format.to_lowercase().contains("blu-ray") {
@@ -1984,7 +2034,8 @@ impl App {
             fps: "25 fps".into(),
             bitrate_kbps,
             export_video: video_export,
-            export_audio: true,
+            // .m2v files are video-only elementary streams.
+            export_audio: audio_export,
             quality: "Target Bitrate (1-Pass)".into(),
             audio_codec,
             audio_channels,
@@ -2009,6 +2060,8 @@ impl App {
             .unwrap_or_default();
         let format = if ext == "mts" {
             "MTS (AVCHD)"
+        } else if ext == "m2v" {
+            "M2V (MPEG-2 Video)"
         } else if ext == "m2ts" || ext == "ts" {
             "M2TS Transport Stream"
         } else {
@@ -2216,6 +2269,60 @@ impl App {
         }
     }
 
+    /// Look for ffmpeg/ffprobe again (after installing, or after the
+    /// person installed it by hand while the program was open).
+    fn recheck_ffmpeg(&mut self) {
+        self.ffmpeg_path = find_tool("ffmpeg");
+        self.ffprobe_path = find_tool("ffprobe");
+        self.ffmpeg_available = self.ffmpeg_path.is_some();
+        if self.ffmpeg_available && self.current.is_none() {
+            self.simulated = false;
+        }
+    }
+
+    /// Start the one-click FFmpeg install (winget / Homebrew) on a
+    /// background thread; the "Install FFmpeg" window shows the result
+    /// when it finishes and then re-checks for ffmpeg.
+    fn start_ffmpeg_install(&mut self) {
+        if self.ffmpeg_install_running {
+            return;
+        }
+        let Some((exe, args)) = ffmpeg_install_action() else {
+            self.ffmpeg_install_status =
+                "There is no one-click installer for this system - follow the instructions below, then click \"Re-check for FFmpeg\".".into();
+            return;
+        };
+        self.ffmpeg_install_running = true;
+        self.ffmpeg_install_status =
+            "Installing FFmpeg... this can take a few minutes.".into();
+        let (tx, rx) = mpsc::channel::<String>();
+        self.ffmpeg_install_rx = Some(rx);
+        std::thread::spawn(move || {
+            let msg = match Command::new(exe).args(&args).output() {
+                Ok(out) if out.status.success() => {
+                    "The installer finished. ChimeraCraft is checking for FFmpeg again..."
+                        .to_string()
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    let tail: String = err.chars().rev().take(400).collect::<String>()
+                        .chars().rev().collect();
+                    format!(
+                        "The installer stopped with an error ({} exited with {}). {}",
+                        exe,
+                        out.status,
+                        tail.trim()
+                    )
+                }
+                Err(e) => format!(
+                    "Could not start \"{}\": {}. Open the FFmpeg download page instead (button below).",
+                    exe, e
+                ),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
     fn open_settings_for(&mut self, idx: usize) {
         if let Some(job) = self.jobs.get(idx).cloned() {
             self.set_format = job.format.clone();
@@ -2252,7 +2359,8 @@ impl App {
                 job.fps = self.set_fps.clone();
                 job.bitrate_kbps = self.set_bitrate;
                 job.export_video = self.set_video;
-                job.export_audio = self.set_audio;
+                // .m2v stores no sound, whatever the tick-box says.
+                job.export_audio = self.set_audio && !is_m2v_format(&self.set_format);
                 job.quality = self.set_quality.clone();
                 job.audio_codec = self.set_audio_codec.clone();
                 job.audio_channels = self.set_audio_channels.clone();
@@ -2348,7 +2456,7 @@ impl App {
             }
             job.split_seconds = 0.0;
             job.export_video = !audio_only;
-            job.export_audio = true;
+            job.export_audio = !is_m2v_format(&preset.format);
             if job.status == "Done" || job.status == "Failed" {
                 job.status = "Ready".into();
             }
@@ -3135,7 +3243,7 @@ fn video_encoder_for_format(format: &str) -> &'static str {
         "libvpx-vp9"
     } else if f.contains("av1") {
         "libaom-av1"
-    } else if f.contains("mpeg-2") || f.contains("dvd") {
+    } else if f.contains("mpeg-2") || f.contains("dvd") || f.contains("m2v") {
         "mpeg2video"
     } else if f.contains("mpeg-4") {
         "mpeg4"
@@ -3286,7 +3394,7 @@ fn disc_audio_bitrate_cap(format: &str, codec: &str) -> u32 {
 /// audio (PCM from rate/bits/channels, FLAC/TrueHD/DTS-HD copy approx).
 /// Returns 0 when no audio is exported.
 fn job_audio_kbps_estimate(job: &Job) -> u32 {
-    if !job.export_audio {
+    if !job.export_audio || is_m2v_format(&job.format) {
         return 0;
     }
     let cap = disc_audio_bitrate_cap(&job.format, &job.audio_codec);
@@ -3714,8 +3822,10 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
     // Stream Copy quality: a remux — picture and sound pass through
     // unchanged into the new container (no filters, no bitrates).
     let stream_copy = is_stream_copy_quality(&job.quality);
+    // .m2v is a video-only elementary stream: never write sound into it.
+    let is_m2v = is_m2v_format(&job.format);
     let want_video = job.export_video && !audio_only && pass != 255;
-    let want_audio = job.export_audio && !image_seq && !is_gif && pass != 1;
+    let want_audio = job.export_audio && !image_seq && !is_gif && pass != 1 && !is_m2v;
 
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -3941,6 +4051,13 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
             // splitting, the segment muxer wraps the same format below.)
             args.push("-f".into());
             args.push("mpegts".into());
+        } else if pass != 1 && job.split_seconds <= 0.0 && is_m2v {
+            // .m2v is the raw MPEG-2 video elementary stream: ask for
+            // that muxer by name so the file is right even if the
+            // output name was changed by hand. (With stream copy the
+            // copied picture goes into the same raw stream.)
+            args.push("-f".into());
+            args.push("mpeg2video".into());
         }
     } else {
         args.push("-vn".into());
@@ -4035,6 +4152,8 @@ fn build_ffmpeg_args(job: &Job, output: &str, pass: u8, passlog: &str) -> Vec<St
             || output.to_lowercase().ends_with(".ts")
         {
             "mpegts"
+        } else if output.to_lowercase().ends_with(".m2v") {
+            "mpeg2video"
         } else if output.to_lowercase().ends_with(".mpg") {
             "mpeg"
         } else if output.to_lowercase().ends_with(".mkv") {
@@ -4282,6 +4401,7 @@ fn ts_align_up(n: u64, packet: u64) -> u64 {
 fn container_segment_format(path: &str) -> Option<&'static str> {
     match path_ext_lower(path).as_str() {
         "mts" | "m2ts" | "ts" => Some("mpegts"),
+        "m2v" => Some("mpeg2video"),
         "mkv" => Some("matroska"),
         "mpg" | "mpeg" => Some("mpeg"),
         "mp4" | "mov" | "m4v" => Some("mp4"),
@@ -5729,6 +5849,80 @@ fn find_tool(name: &str) -> Option<String> {
     None
 }
 
+/// Official FFmpeg download page, linked from the Help menu and the
+/// "Install FFmpeg" window.
+const FFMPEG_DOWNLOAD_PAGE: &str = "https://www.ffmpeg.org/download.html";
+
+/// The one-line command that installs FFmpeg on this system, shown in
+/// the "Install FFmpeg" window for copying into a terminal.
+fn ffmpeg_install_command_text() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "brew install ffmpeg"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "sudo apt install ffmpeg   # Debian/Ubuntu - see the window for other distros"
+    }
+}
+
+/// A runnable one-click installer for this system, if there is a single
+/// obvious one: winget on Windows, Homebrew on macOS. Linux has several
+/// package managers, so there the window shows the commands to copy
+/// instead of running one blind.
+fn ffmpeg_install_action() -> Option<(&'static str, Vec<&'static str>)> {
+    #[cfg(target_os = "windows")]
+    {
+        Some((
+            "winget",
+            vec![
+                "install",
+                "--id",
+                "Gyan.FFmpeg",
+                "-e",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+            ],
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(("brew", vec!["install", "ffmpeg"]))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Plain instructions for installing FFmpeg by hand on each system,
+/// shown in the "Install FFmpeg" window.
+fn ffmpeg_install_instructions() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "Windows: click \"Install with winget\" below, or run this in a terminal:\n\
+         winget install --id Gyan.FFmpeg -e\n\
+         (the download page button below is the manual alternative)"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS: click \"Install with Homebrew\" below (needs Homebrew from brew.sh), \
+         or run this in a terminal:\nbrew install ffmpeg"
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "Linux: install ffmpeg with your distro's package manager:\n\
+         sudo apt install ffmpeg       (Debian/Ubuntu family)\n\
+         sudo dnf install ffmpeg       (Fedora/RHEL family)\n\
+         sudo pacman -S ffmpeg         (Arch/Manjaro)\n\
+         sudo zypper install ffmpeg    (openSUSE)"
+    }
+}
+
 /// Probe duration/size with ffprobe when present; either way, fall back
 /// to reading the MP4/MOV boxes ourselves for anything still unknown
 /// (films often keep their index at the end of the file, hence seeking).
@@ -5927,7 +6121,7 @@ fn estimated_output_bytes(job: &Job, info: &MediaInfo, src_size: u64) -> u64 {
     }
 
     let mut a_kbps = 0.0f64;
-    if job.export_audio && !image_seq && !job.format.to_lowercase().contains("gif") {
+    if job.export_audio && !image_seq && !is_m2v_format(&job.format) && !job.format.to_lowercase().contains("gif") {
         if is_atmos_joc_codec(&job.audio_codec) {
             a_kbps = if job.audio_bitrate_kbps > 0 {
                 job.audio_bitrate_kbps.min(768)
@@ -6930,7 +7124,7 @@ fn main() -> eframe::Result<()> {
         }));
     }
 
-    let app = App::new(args.screenshot.clone(), args.test_browse, args.test_settings, args.test_presets, args.test_atmos, args.test_disc, args.test_splitter, args.test_demux, args.test_about, args.test_bd);
+    let app = App::new(args.screenshot.clone(), args.test_browse, args.test_settings, args.test_presets, args.test_atmos, args.test_disc, args.test_splitter, args.test_demux, args.test_about, args.test_bd, args.test_ffmpeg_install);
     eframe::run_native(
         "ChimeraCraft",
         native_options,
@@ -7205,6 +7399,16 @@ impl eframe::App for App {
                         ui.checkbox(&mut self.show_path_mapping, l_path);
                     });
                     ui.menu_button(menu_text(self.t("Help")), |ui| {
+                        if ui.button("Install FFmpeg...").clicked() {
+                            self.ffmpeg_install_open = true;
+                            self.ffmpeg_install_status.clear();
+                            ui.close_menu();
+                        }
+                        if ui.button("FFmpeg download page (ffmpeg.org)").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(FFMPEG_DOWNLOAD_PAGE));
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button(self.t("About ChimeraCraft...")).clicked() {
                             self.about_open = true;
                             ui.close_menu();
@@ -7670,6 +7874,14 @@ impl eframe::App for App {
                                         .size(10.5)
                                         .color(pal.muted),
                                 );
+                                if !self.ffmpeg_available {
+                                    child.horizontal(|ui| {
+                                        if small_button(ui, "Install FFmpeg...", "Open the FFmpeg installer (Help menu)", &pal).clicked() {
+                                            self.ffmpeg_install_open = true;
+                                            self.ffmpeg_install_status.clear();
+                                        }
+                                    });
+                                }
                             }
                             child.add_space(8.0);
                             child.horizontal(|ui| {
@@ -8223,6 +8435,7 @@ impl eframe::App for App {
         self.show_settings_dialog(ctx);
         self.show_add_folder_dialog(ctx);
         self.show_about_dialog(ctx);
+        self.show_ffmpeg_install_dialog(ctx);
         self.show_browse_dialog(ctx);
         self.show_splitter_dialog(ctx);
         let legacy = self
@@ -9811,6 +10024,130 @@ impl App {
         }
     }
 
+    /// "Install FFmpeg" window, opened from the Help menu (and from the
+    /// preview-mode notice while encoding): shows whether ffmpeg is
+    /// found, installs it in one click where possible (winget on
+    /// Windows, Homebrew on macOS), links to the official download
+    /// page, and can copy the terminal command.
+    fn show_ffmpeg_install_dialog(&mut self, ctx: &egui::Context) {
+        if !self.ffmpeg_install_open {
+            return;
+        }
+        // Poll the installer thread.
+        if let Some(rx) = &self.ffmpeg_install_rx {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    self.ffmpeg_install_rx = None;
+                    self.ffmpeg_install_running = false;
+                    self.ffmpeg_install_status = msg;
+                    self.recheck_ffmpeg();
+                    if self.ffmpeg_available {
+                        self.ffmpeg_install_status = format!(
+                            "{}\nFFmpeg found{} - jobs now convert for real. No restart needed.",
+                            self.ffmpeg_install_status,
+                            self.ffmpeg_path
+                                .as_deref()
+                                .map(|p| format!(" at {}", p))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ffmpeg_install_rx = None;
+                    self.ffmpeg_install_running = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.ffmpeg_install_running {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        let mut open = self.ffmpeg_install_open;
+        let mut close_clicked = false;
+        egui::Window::new("Install FFmpeg")
+            .open(&mut open)
+            .resizable(true)
+            .default_size(Vec2::new(520.0, 380.0))
+            .min_width(400.0)
+            .min_height(280.0)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    if self.ffmpeg_available {
+                        ui.label(format!(
+                            "FFmpeg found{} - ChimeraCraft converts files for real.",
+                            self.ffmpeg_path
+                                .as_deref()
+                                .map(|p| format!(" at {}", p))
+                                .unwrap_or_default()
+                        ));
+                    } else {
+                        ui.label(
+                            "FFmpeg was not found on this computer yet, so ChimeraCraft is running in preview mode: the queue, presets and progress work, but finished files are placeholders. Install FFmpeg (free) to convert for real - pick any way below.",
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(ffmpeg_install_instructions()).monospace());
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if let Some((exe, _)) = ffmpeg_install_action() {
+                            let label = if exe == "winget" {
+                                "Install FFmpeg with winget"
+                            } else {
+                                "Install FFmpeg with Homebrew"
+                            };
+                            if ui
+                                .add_enabled(!self.ffmpeg_install_running, egui::Button::new(label))
+                                .clicked()
+                            {
+                                self.start_ffmpeg_install();
+                            }
+                        }
+                        if ui.button("Open the FFmpeg download page").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(FFMPEG_DOWNLOAD_PAGE));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy the install command").clicked() {
+                            ui.ctx().copy_text(ffmpeg_install_command_text().to_string());
+                            self.ffmpeg_install_status =
+                                "Copied - paste it into a terminal (for example PowerShell on Windows).".into();
+                        }
+                        if ui.button("Re-check for FFmpeg").clicked() {
+                            self.recheck_ffmpeg();
+                            self.ffmpeg_install_status = if self.ffmpeg_available {
+                                format!(
+                                    "FFmpeg found{} - jobs now convert for real.",
+                                    self.ffmpeg_path
+                                        .as_deref()
+                                        .map(|p| format!(" at {}", p))
+                                        .unwrap_or_default()
+                                )
+                            } else {
+                                "FFmpeg is still not found. If you just installed it, wait a moment and click again - or use the download page above.".into()
+                            };
+                        }
+                    });
+                    if self.ffmpeg_install_running {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Installing FFmpeg... this can take a few minutes. Keep this window open to see the result here.");
+                        });
+                    }
+                    if !self.ffmpeg_install_status.is_empty() {
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.label(self.ffmpeg_install_status.clone());
+                    }
+                    ui.add_space(10.0);
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        self.ffmpeg_install_open = open && !close_clicked;
+    }
+
     fn show_about_dialog(&mut self, ctx: &egui::Context) {
         let pal = active_palette(ctx);
         if !self.about_open {
@@ -9860,12 +10197,18 @@ impl App {
                 ui.label("• Dolby Atmos: open the Dolby Atmos preset group, or Export Settings -> Audio -> Dolby Atmos. MP4 uses E-AC-3 JOC (5.1.4/7.1.4 heights, up to 768 kbps); MKV/UHD Blu-ray copies TrueHD Atmos from the source.");
                 ui.label("• Path Mapping (bottom-right): add From -> To folder rules so moved sources are relinked and outputs land in the mapped folder. Tick a rule on or off with its checkbox; the longest matching folder wins.");
                 ui.label("• MTS/M2TS: camera AVCHD files (.mts) and transport streams (.m2ts) are first-class outputs (with AVCHD/Blu-ray limits), and adding an .mts file queues it as an MTS job. Quality “Stream Copy (No Re-encode)” remuxes a file into another container unchanged.");
+                ui.label("• M2V: choose M2V (MPEG-2 Video) in the Format list (or the M2V preset group) for a video-only .m2v elementary stream for disc authoring — the sound is then supplied separately, as authoring programs expect. Files ending in .mts or .m2v queue up with the right format automatically.");
+                ui.label("• FFmpeg: Help > Install FFmpeg shows whether ffmpeg is found, installs it in one click on Windows/macOS, links to ffmpeg.org, and copies the terminal install command.");
                 ui.label("• Muxer (File menu or the Muxer toolbar button): mux picture, sound and subtitle tracks from several files into one file tsMuxer-style (with per-track delay and language), with output types MP4/MKV/MTS/M2TS/MPG/MOV and optional splitting by time, size or equal parts plus a chapters file; also split an existing file into numbered parts, join parts back into one file, combine a separate video file and sound file, or demux a file into its picture, sound and subtitle tracks — all by stream copy, nothing re-encoded.");
                 ui.add_space(6.0);
                 if self.ffmpeg_available {
                     ui.label("ffmpeg was found on this computer, so jobs are converted for real.");
                 } else {
                     ui.label("ffmpeg was not found on this computer, so this is a preview: the queue, presets and progress work, and finished files are placeholders sized for the chosen settings (a 4K job comes out much bigger than 1080p). Install ffmpeg to convert for real.");
+                    if ui.button("Install FFmpeg...").clicked() {
+                        self.ffmpeg_install_open = true;
+                        self.ffmpeg_install_status.clear();
+                    }
                 }
                 });
             });
@@ -11126,6 +11469,145 @@ mod tests {
         let remux = rows.iter().find(|r| r.name == "Remux MTS to MKV (stream copy)").expect("remux preset");
         assert_eq!(remux.quality, "Stream Copy (No Re-encode)");
         assert_eq!(remux.format, "MKV (Matroska)");
+        let p25 = rows.iter().find(|r| r.name == "MTS AVCHD 1080p25 (AC-3)").expect("mts 1080p25 preset");
+        assert_eq!(p25.format, "MTS (AVCHD)");
+        assert_eq!(p25.bitrate, "20000 kbps");
+    }
+
+    #[test]
+    fn m2v_format_is_video_only_mpeg2_elementary_stream() {
+        // .m2v ending, picture encoded as MPEG-2, and never any sound.
+        assert_eq!(format_ext("M2V (MPEG-2 Video)"), "m2v");
+        assert_eq!(video_encoder_for_format("M2V (MPEG-2 Video)"), "mpeg2video");
+        assert!(is_m2v_format("M2V (MPEG-2 Video)"));
+        assert!(!is_m2v_format("MTS (AVCHD)"));
+        assert_eq!(extension_category(Path::new("clip.m2v")), 0);
+        assert!(FORMATS.contains(&"M2V (MPEG-2 Video)"));
+        let j = job("M2V (MPEG-2 Video)", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "5.1 Surround", 384, 48000, 8000);
+        let a = joined(&build_ffmpeg_args(&j, "movie.m2v", 0, ""));
+        assert!(a.contains("-c:v mpeg2video"), "{}", a);
+        assert!(a.contains("-b:v 8000k"), "{}", a);
+        assert!(a.contains("-f mpeg2video"), "{}", a);
+        assert!(a.contains("-an"), "{}", a);
+        assert!(!a.contains("-c:a"), "{}", a);
+        assert!(!a.contains("ac3"), "{}", a);
+        // No size charge for sound that is never written.
+        assert_eq!(job_audio_kbps_estimate(&j), 0);
+        // Splitting an .m2v encode numbers .m2v parts via the raw muxer.
+        let mut s = j.clone();
+        s.split_seconds = 600.0;
+        let sa = joined(&build_ffmpeg_args(&s, "movie_%03d.m2v", 0, ""));
+        assert!(sa.contains("-segment_format mpeg2video"), "{}", sa);
+        assert_eq!(container_segment_format("a.m2v"), Some("mpeg2video"));
+        // Presets and the settings note exist.
+        let rows = default_preset_rows();
+        let pal = rows.iter().find(|r| r.name == "M2V DVD PAL 720x576").expect("m2v pal preset");
+        assert_eq!(pal.format, "M2V (MPEG-2 Video)");
+        assert_eq!(pal.frame_size, "720x576");
+        let hd = rows.iter().find(|r| r.name == "M2V Broadcast HD 1080i").expect("m2v hd preset");
+        assert_eq!(hd.bitrate, "20000 kbps");
+        assert!(disc_limit_note("M2V (MPEG-2 Video)").unwrap().contains("video-only"));
+    }
+
+    #[test]
+    fn real_ffmpeg_m2v_and_mts_end_to_end() {
+        // Skips (passes) without ffmpeg. Where it is installed, drives
+        // the real encode path for an .m2v (video-only MPEG-2) and an
+        // .mts (AVCHD) output and probes what came out.
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        let probe = find_tool("ffprobe").unwrap_or_default();
+        let dir = std::env::temp_dir();
+        let stem = format!("media_encoder_m2v_{}", std::process::id());
+        let src = dir.join(format!("{}_src.mpg", stem));
+        let made = std::process::Command::new(&ff)
+            .args([
+                "-y", "-f", "lavfi", "-i", "testsrc=size=720x576:rate=25:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-c:v", "mpeg2video", "-b:v", "7000k", "-c:a", "ac3", "-b:a", "448k", "-ar", "48000",
+                &src.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let run = |j: Job| -> bool {
+            let (tx, rx) = mpsc::channel();
+            run_ffmpeg_encode(j, tx, &ff, &probe);
+            let mut ok = None;
+            while let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+                if let EncodeMsg::Finished(f) = msg {
+                    ok = Some(f);
+                    break;
+                }
+            }
+            ok == Some(true)
+        };
+        let probe_text = |path: &Path| -> String {
+            if probe.is_empty() {
+                return String::new();
+            }
+            std::process::Command::new(&probe)
+                .args([
+                    "-v", "error", "-show_entries",
+                    "format=format_name:stream=codec_type,codec_name", "-of", "csv=p=0",
+                ])
+                .arg(path)
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .unwrap_or_default()
+        };
+        // .m2v: even with sound ticked on, the file is picture-only.
+        let mut mv = job("M2V (MPEG-2 Video)", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "Stereo (2.0)", 448, 48000, 8000);
+        mv.source = src.to_string_lossy().to_string();
+        mv.output = dir.join(format!("{}_1.m2v", stem)).to_string_lossy().to_string();
+        mv.width = 720;
+        mv.height = 576;
+        mv.fps = "25 fps".into();
+        assert!(run(mv.clone()), "m2v encode failed");
+        assert!(Path::new(&mv.output).exists(), "{}", mv.output);
+        let info = probe_text(Path::new(&mv.output));
+        if !info.is_empty() {
+            assert!(info.contains("mpeg2video"), "{}", info);
+            assert!(!info.contains("audio"), "m2v must have no sound track: {}", info);
+        }
+        // .mts: AVCHD picture + AC-3 sound in an MPEG transport stream.
+        let mut mj = job("MTS (AVCHD)", "Target Bitrate (1-Pass)", "AC-3 (Dolby Digital)", "Stereo (2.0)", 256, 48000, 16000);
+        mj.source = src.to_string_lossy().to_string();
+        mj.output = dir.join(format!("{}_1.mts", stem)).to_string_lossy().to_string();
+        mj.width = 1280;
+        mj.height = 720;
+        mj.fps = "25 fps".into();
+        assert!(run(mj.clone()), "mts encode failed");
+        assert!(Path::new(&mj.output).exists(), "{}", mj.output);
+        let info = probe_text(Path::new(&mj.output));
+        if !info.is_empty() {
+            assert!(info.contains("h264"), "{}", info);
+            assert!(info.contains("ac3"), "{}", info);
+            assert!(info.contains("mpegts"), "{}", info);
+        }
+        for f in [&mv.output, &mj.output] {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn ffmpeg_install_helpers_offer_a_command_and_the_download_page() {
+        assert_eq!(FFMPEG_DOWNLOAD_PAGE, "https://www.ffmpeg.org/download.html");
+        assert!(!ffmpeg_install_command_text().is_empty());
+        assert!(!ffmpeg_install_instructions().is_empty());
+        #[cfg(target_os = "windows")]
+        {
+            assert!(ffmpeg_install_command_text().contains("winget"));
+            let (exe, args) = ffmpeg_install_action().expect("winget action");
+            assert_eq!(exe, "winget");
+            assert!(args.iter().any(|a| *a == "Gyan.FFmpeg"));
+        }
     }
 
     #[test]

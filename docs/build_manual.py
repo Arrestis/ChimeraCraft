@@ -20,7 +20,7 @@ from reportlab.platypus import (
 )
 from reportlab.platypus.flowables import HRFlowable
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "ChimeraCraft-Manual.pdf")
 SHOT = os.path.join(HERE, "images", "main-window.png")
@@ -338,7 +338,8 @@ def story(toc_entries):
     ]))
     st.append(h2("Starting the program"))
     st.append(p(
-        "Unzip the download for your system, then start the program: "
+        "Unzip the download for your system (or, on Windows, double-click "
+        "the .msi installer to install properly), then start the program: "
         "<b>ChimeraCraft.exe</b> on Windows, <b>ChimeraCraft</b> on macOS and "
         "Linux. On macOS the app is not notarised: right-click it and choose "
         "<b>Open</b> the first time. If you use one of the Linux installer "
@@ -365,6 +366,13 @@ def story(toc_entries):
         ["Windows on ARM (Copilot+ PCs, Snapdragon laptops)",
          "windows-arm64.zip",
          "Windows 11 on an ARM processor."],
+        ["Windows installers (.msi packages)",
+         "windows-x64.msi, windows-x86.msi or windows-arm64.msi",
+         "The same three Windows builds as a proper installer: "
+         "double-click to install into Program Files, with Start-menu "
+         "and desktop shortcuts. Pick the row for your processor, just "
+         "like the .zip files - or run msiexec /i with the file's name "
+         "for a silent install."],
         ["Mac with Apple silicon (M1, M2, M3, M4)",
          "macos-apple-silicon.tar.gz",
          "macOS on Apple silicon."],
@@ -402,7 +410,15 @@ def story(toc_entries):
     st.append(h2("Installing ffmpeg (recommended)"))
     st.append(p(
         "ffmpeg is the free engine that does the actual encoding. ChimeraCraft "
-        "finds it automatically once it is installed - nothing to configure:"))
+        "finds it automatically once it is installed - nothing to configure. "
+        "The quickest way is built into the program: choose <b>Help &gt; "
+        "Install FFmpeg</b>. That window tells you whether ffmpeg is already "
+        "found, installs it for you in one click on Windows (using winget) "
+        "and macOS (using Homebrew), links to the official download page at "
+        "ffmpeg.org, and can copy the terminal command for your system. "
+        "After installing, click <b>Re-check for FFmpeg</b> - no restart is "
+        "needed. You can also install it yourself:"))
+
     st.append(table([
         ["System", "How to install ffmpeg"],
         ["Windows 10 / 11", "Open a terminal and run: winget install Gyan.FFmpeg"],

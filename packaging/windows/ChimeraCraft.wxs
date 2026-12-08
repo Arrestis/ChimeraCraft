@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ChimeraCraft Windows installer (.msi), built with the WiX Toolset v5.
+
+  Build it (from the repository root, after the release cargo build):
+    wix build packaging/windows/ChimeraCraft.wxs -arch x64
+      -d Version=0.5.0
+      -d BinDir=(folder holding ChimeraCraft.exe, the manual PDF and README.txt)
+      -o ChimeraCraft-v0.5.0-windows-x64.msi
+
+  The release workflow builds one .msi per Windows architecture
+  (x64, x86, ARM64) the same way.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="ChimeraCraft"
+    Manufacturer="ChimeraCraft"
+    Version="$(var.Version)"
+    UpgradeCode="{9FDEC277-EA5C-47B7-9E3E-0AE9853901A2}"
+    Scope="perMachine"
+    Compressed="yes">
+    <MajorUpgrade
+      Schedule="afterInstallExecute"
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="A newer version of ChimeraCraft is already installed. Please uninstall it first, or install the newer version." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ChimeraCraftIcon" SourceFile="packaging/windows/chimeracraft.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ChimeraCraft">
+        <Component Id="ChimeraCraftExeComponent" Guid="{7544B9BF-421B-419D-92B5-CAB953766CF1}">
+          <File Id="ChimeraCraftExe" Name="ChimeraCraft.exe" Source="$(var.BinDir)\ChimeraCraft.exe" KeyPath="yes">
+            <Shortcut Id="ChimeraCraftStartMenu" Name="ChimeraCraft" Directory="ProgramMenuChimeraCraft" WorkingDirectory="INSTALLFOLDER" Icon="ChimeraCraftIcon" Advertise="yes" />
+            <Shortcut Id="ChimeraCraftDesktop" Name="ChimeraCraft" Directory="DesktopFolder" WorkingDirectory="INSTALLFOLDER" Icon="ChimeraCraftIcon" Advertise="yes" />
+          </File>
+          <RemoveFolder Id="RemoveChimeraCraftMenu" Directory="ProgramMenuChimeraCraft" On="uninstall" />
+        </Component>
+        <Component Id="ChimeraCraftManualComponent" Guid="{972ADF34-970E-4379-83E2-E84083AD04FF}">
+          <File Id="ChimeraCraftManual" Name="ChimeraCraft-Manual.pdf" Source="$(var.BinDir)\ChimeraCraft-Manual.pdf" KeyPath="yes" />
+        </Component>
+        <Component Id="ChimeraCraftReadmeComponent" Guid="{7BEBA423-CBA5-4B5F-BEF6-3E63013730C8}">
+          <File Id="ChimeraCraftReadme" Name="README.txt" Source="$(var.BinDir)\README.txt" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuChimeraCraft" Name="ChimeraCraft" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="ChimeraCraft" Level="1">
+      <ComponentRef Id="ChimeraCraftExeComponent" />
+      <ComponentRef Id="ChimeraCraftManualComponent" />
+      <ComponentRef Id="ChimeraCraftReadmeComponent" />
+    </Feature>
+
+    <!-- No custom UI tables: Windows Installer shows its own basic
+         progress dialog, and msiexec /qn installs silently. This keeps
+         the build free of extra extensions to download. -->
+  </Package>
+</Wix>

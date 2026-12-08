@@ -6,6 +6,15 @@ preset, set the output, and press start.
 - Queue with per-file format, preset, output file and status
 - Preset browser (audio-only, broadcast, camera, devices, DVD & Blu-ray,
   image sequences, web video and more) with user presets you can save
+- **Help > Install FFmpeg** menu link: shows whether ffmpeg is found,
+  installs it in one click on Windows (`winget`) and macOS (Homebrew),
+  links to the official ffmpeg.org download page, and copies the
+  terminal install command for any system
+- **M2V encoding**: a video-only MPEG-2 elementary-stream (`.m2v`)
+  format and presets (DVD PAL/NTSC, broadcast SD/HD) for disc
+  authoring, alongside the existing **MTS/AVCHD (`.mts`)** encoding
+  presets with their spec limits — dropping a `.mts` or `.m2v` file
+  onto the queue picks the matching format automatically
 - Export settings for format, frame size, quality/bitrate and audio
   (codec, channels, sample rate) — including Dolby Atmos layouts
 - Watch folders that encode new files automatically
@@ -30,7 +39,8 @@ them it writes a full encode plan and still produces the laced audio,
 subtitles, chapters and authoring files.
 
 Built with Rust and egui. Real conversions run through ffmpeg, which the
-app finds automatically when installed (it is not bundled):
+app finds automatically when installed (it is not bundled). The easiest
+way to install it is **Help > Install FFmpeg** inside the app; or:
 
 - Windows: `winget install Gyan.FFmpeg`
 - macOS: `brew install ffmpeg`
@@ -60,6 +70,7 @@ versions are built automatically for every platform — see
 | `…-windows-x64.zip` | Windows 11 / 10, 64-bit (Intel/AMD) |
 | `…-windows-x86.zip` | Windows, 32-bit (also runs on 64-bit Windows) |
 | `…-windows-arm64.zip` | Windows 11 on ARM (Snapdragon/Copilot+ PCs) |
+| `…-windows-x64.msi` / `…-windows-x86.msi` / `…-windows-arm64.msi` | Windows installer packages (WiX) for the same three builds — install into Program Files with Start-menu and desktop shortcuts, or `msiexec /i <file> /qn` for a silent install |
 | `…-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1–M4) |
 | `…-macos-intel.tar.gz` | macOS on Intel Macs |
 | `…-linux-x64.tar.gz` / `…-linux-arm64.tar.gz` | Linux portable build — unpack and run, on any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, …) |
@@ -86,6 +97,14 @@ cargo build --release
 
 The binary is `target/release/chimeracraft` (Windows: `chimeracraft.exe`).
 Run it with `--screenshot <file.png>` to save a picture of the window and exit.
+
+On Windows you can also build an `.msi` installer with the [WiX
+Toolset](https://wixtoolset.org/) v5 (`dotnet tool install --global wix`):
+point `BinDir` at a folder holding `ChimeraCraft.exe`, the manual PDF
+and `README.txt`, then
+`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.5.0 -d BinDir=<folder> -o ChimeraCraft.msi`
+(`-arch x86` / `-arch arm64` for the other Windows builds). The release
+workflow builds all three `.msi` files automatically.
 
 On Linux you may need the egui/winit development libraries first, e.g. on
 Debian/Ubuntu:

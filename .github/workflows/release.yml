@@ -1,7 +1,8 @@
 name: Release ChimeraCraft
 
 # Publishes downloadable builds of ChimeraCraft for every desktop platform:
-#   Windows: 64-bit (x86-64), 32-bit (x86) and ARM64
+#   Windows: 64-bit (x86-64), 32-bit (x86) and ARM64, each as a portable
+#   .zip and as an installable .msi (WiX, packaging/windows/)
 #   macOS: Apple silicon and Intel
 #   Linux (x86-64 and ARM64): a portable build that runs across mainstream
 #   distros (Ubuntu, Debian, Fedora, Arch, ...) plus installable packages
@@ -20,7 +21,7 @@ on:
       tag:
         description: "Release tag to create, e.g. v0.1.0"
         required: true
-        default: "v0.4.0"
+        default: "v0.5.0"
 
 permissions:
   contents: write
@@ -40,6 +41,7 @@ jobs:
             out_name: ChimeraCraft.exe
             package: zip
             native: false
+            msi_arch: x86
           - label: windows-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -47,6 +49,7 @@ jobs:
             out_name: ChimeraCraft.exe
             package: zip
             native: true
+            msi_arch: x64
           - label: windows-arm64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
@@ -54,6 +57,7 @@ jobs:
             out_name: ChimeraCraft.exe
             package: zip
             native: true
+            msi_arch: arm64
           - label: macos-apple-silicon
             os: macos-latest
             target: aarch64-apple-darwin
@@ -144,6 +148,24 @@ jobs:
           Compress-Archive -Path "dist/ChimeraCraft-$env:VERSION-${{ matrix.label }}" `
             -DestinationPath "dist/ChimeraCraft-$env:VERSION-${{ matrix.label }}.zip"
 
+      - name: Pack the Windows installer (.msi)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "wix tool install reported $LASTEXITCODE - continuing in case it is already present"
+            $LASTEXITCODE = 0
+          }
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          $ver = $env:VERSION -replace '^v', ''
+          $binDir = (Resolve-Path "dist/ChimeraCraft-$env:VERSION-${{ matrix.label }}").Path
+          wix build packaging/windows/ChimeraCraft.wxs `
+            -arch ${{ matrix.msi_arch }} `
+            -d Version=$ver `
+            -d BinDir=$binDir `
+            -o "dist/ChimeraCraft-$env:VERSION-${{ matrix.label }}.msi"
+
       - name: Pack the Linux installer packages (.deb and .rpm)
         if: runner.os == 'Linux'
         shell: bash
@@ -223,7 +245,7 @@ jobs:
           /usr/share/icons/hicolor/512x512/apps/chimeracraft.png
 
           %changelog
-          * Tue Dec 08 2026 ChimeraCraft <chimeracraft@localhost> - 0.4.0-1
+          * Tue Dec 08 2026 ChimeraCraft <chimeracraft@localhost> - 0.5.0-1
           SPEC
           rpmbuild -bb \
             --define "_topdir $PWD/rpmbuild" \
@@ -240,6 +262,7 @@ jobs:
           name: ChimeraCraft-${{ matrix.label }}
           path: |
             dist/*.zip
+            dist/*.msi
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
@@ -275,6 +298,8 @@ jobs:
           cat > ../RELEASE_NOTES.md <<'EOF'
           ## ChimeraCraft downloads
 
+          **New in this version:** a **Help > Install FFmpeg** menu link (one-click install on Windows/macOS, download-page link, and a copyable terminal command); **.m2v encoding support** (M2V MPEG-2 video-only format and presets, for disc authoring) alongside the existing **.mts/AVCHD encoding** presets; and **Windows .msi installers** for all three Windows builds.
+
           Pick the file for your computer:
 
           | Download | For |
@@ -282,6 +307,9 @@ jobs:
           | `ChimeraCraft-<version>-windows-x64.zip` | Windows 11 / 10, 64-bit (Intel/AMD) |
           | `ChimeraCraft-<version>-windows-x86.zip` | Windows, 32-bit (also runs on 64-bit Windows) |
           | `ChimeraCraft-<version>-windows-arm64.zip` | Windows 11, ARM (Snapdragon/Copilot+ PCs) |
+          | `ChimeraCraft-<version>-windows-x64.msi` | Windows 64-bit installer - installs into Program Files with Start-menu and desktop shortcuts (or run `msiexec /i <file> /qn` to install silently) |
+          | `ChimeraCraft-<version>-windows-x86.msi` | Windows 32-bit installer, as above |
+          | `ChimeraCraft-<version>-windows-arm64.msi` | Windows ARM installer, as above |
           | `ChimeraCraft-<version>-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1-M4) |
           | `ChimeraCraft-<version>-macos-intel.tar.gz` | macOS on Intel Macs |
           | `ChimeraCraft-<version>-linux-x64.tar.gz` | Linux 64-bit, portable - any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, ...) |
@@ -294,7 +322,9 @@ jobs:
           Unzip/extract, then run `ChimeraCraft` (Windows: `ChimeraCraft.exe`).
 
           **You also need ffmpeg** for real conversions - ChimeraCraft finds it
-          automatically once it is installed:
+          automatically once it is installed. Easiest: open the program and
+          choose **Help > Install FFmpeg** (one-click install on Windows/macOS).
+          Or install it yourself:
           - Windows: `winget install Gyan.FFmpeg`
           - macOS: `brew install ffmpeg`
           - Linux: `sudo apt install ffmpeg` (Debian/Ubuntu), `sudo dnf install ffmpeg` (Fedora/RHEL), `sudo pacman -S ffmpeg` (Arch/Manjaro) or `sudo zypper install ffmpeg` (openSUSE)
