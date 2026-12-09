@@ -1,15 +1,35 @@
 name: Release ChimeraCraft
 
-# Publishes downloadable builds of ChimeraCraft for every desktop platform:
-#   Windows: 64-bit (x86-64), 32-bit (x86) and ARM64, each as a portable
-#   .zip and as an installable .msi (WiX, packaging/windows/)
-#   macOS: Apple silicon and Intel
-#   Linux (x86-64 and ARM64): a portable build that runs across mainstream
-#   distros (Ubuntu, Debian, Fedora, Arch, ...) plus installable packages
-#   for the two big distro families - .deb (Debian/Ubuntu family) and
-#   .rpm (Fedora/RHEL family).
+# Publishes downloadable builds of ChimeraCraft for every desktop platform.
+# Everything happens inside this one workflow - there is no separate manual
+# release script to run:
+#   push a version tag (e.g. v1.0.0) -> build all seven targets -> package
+#   each one -> write SHA256SUMS.txt -> create the GitHub Release and upload
+#   every archive to it (see the `publish` job, `gh release create/upload`
+#   with secrets.GITHUB_TOKEN; the top-level `permissions: contents: write`
+#   below is what allows that).
 #
-# Run it by pushing a version tag (e.g. v0.1.0) or manually from the
+#   Windows (zip, plus an installable .msi via WiX, packaging/windows/):
+#     x86_64-pc-windows-msvc    (64-bit, windows-latest)
+#     i686-pc-windows-msvc      (32-bit, windows-latest, cross-compiled)
+#     aarch64-pc-windows-msvc   (ARM64, windows-11-arm)
+#   macOS (tar.gz, built on macos-latest - the Intel target cross-compiles):
+#     x86_64-apple-darwin, aarch64-apple-darwin
+#   Linux (tar.gz, STATIC musl binaries - no distro libc needed):
+#     x86_64-unknown-linux-musl   (ubuntu-22.04, native)
+#     aarch64-unknown-linux-musl  (ubuntu-24.04-arm, native)
+#   ...plus .deb/.rpm installer packages for the two Linux builds.
+#
+# Compatibility notes (also in README.md "Downloads"):
+#   * Windows 7/8 are NOT guaranteed: the current stable Rust windows-msvc
+#     std and the eframe 0.27 / winit 0.29 / glutin / windows-sys stack are
+#     built against a modern Windows SDK, so Windows 10 is the practical
+#     floor. The i686 build still exists for 32-bit PCs.
+#   * The static Linux binary itself needs no libc, but winit/glutin load
+#     the distro's X11/Wayland/EGL/GL libraries at runtime (dlopen), so a
+#     normal desktop session is still required.
+#
+# Run it by pushing a version tag (e.g. v1.0.0) or manually from the
 # Actions tab ("Run workflow") and typing the tag to create.
 
 on:
@@ -21,14 +41,56 @@ on:
       tag:
         description: "Release tag to create, e.g. v0.1.0"
         required: true
-        default: "v0.7.2"
+        default: "v0.7.3"
 
 permissions:
   contents: write
 
 jobs:
+  # Parse this workflow and check the target list before spending build
+  # minutes: a typo'd triple or a missing trigger/permissions line fails
+  # here in seconds instead of halfway through seven builds.
+  check-workflow:
+    name: Check release workflow
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Parse the workflow and verify triggers, permissions and targets
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --break-system-packages pyyaml
+          python3 - <<'PY'
+          import yaml
+          doc = yaml.safe_load(open('.github/workflows/release.yml'))
+          # PyYAML (YAML 1.1) reads the bare `on:` key as boolean True.
+          on = doc.get(True) or doc.get('on') or {}
+          assert on.get('push', {}).get('tags') == ['v*'], on
+          assert doc['permissions']['contents'] == 'write', doc['permissions']
+          matrix = doc['jobs']['build']['strategy']['matrix']['include']
+          targets = {row['target'] for row in matrix}
+          expected = {
+              'x86_64-pc-windows-msvc', 'i686-pc-windows-msvc',
+              'aarch64-pc-windows-msvc',
+              'x86_64-apple-darwin', 'aarch64-apple-darwin',
+              'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl',
+          }
+          assert targets == expected, targets ^ expected
+          for row in matrix:
+              assert row['os'] and row['package'] in ('zip', 'tar.gz'), row
+          publish = doc['jobs']['publish']
+          assert publish['needs'] == 'build', publish
+          text = publish['steps'][-1]['run']
+          assert 'gh release create' in text and 'gh release upload' in text
+          print('workflow OK: tag trigger, contents: write, 7 targets,')
+          print('zip/tar.gz packaging and in-workflow release upload present')
+          for row in matrix:
+              print(f"  {row['target']:32} {row['os']:18} .{row['package']}")
+          PY
+
   build:
     name: Build (${{ matrix.label }})
+    needs: check-workflow
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -74,7 +136,7 @@ jobs:
             native: false
           - label: linux-x64
             os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
             bin_name: chimeracraft
             out_name: ChimeraCraft
             package: tar.gz
@@ -83,7 +145,7 @@ jobs:
             rpm_arch: x86_64
           - label: linux-arm64
             os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
             bin_name: chimeracraft
             out_name: ChimeraCraft
             package: tar.gz
@@ -109,10 +171,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             pkg-config \
+            musl-tools \
             rpm \
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxkbcommon-dev libwayland-dev \
             libgl1-mesa-dev libegl1-mesa-dev
+          # The Linux targets are static musl builds, linked with musl-gcc.
+          # (winit's X11 backend is pure-Rust x11rb and its Wayland backend
+          # dlopens libwayland-client, and glutin dlopens EGL/GL, so no
+          # glibc libraries are linked into the binary; the dev packages
+          # above are only needed to build the .deb/.rpm metadata.)
+          upper=$(printf '%s' '${{ matrix.target }}' | tr 'abcdefghijklmnopqrstuvwxyz-' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ_')
+          echo "CARGO_TARGET_${upper}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          echo "CC_${upper}=musl-gcc" >> "$GITHUB_ENV"
 
       - name: Install Rust for ${{ matrix.target }}
         uses: dtolnay/rust-toolchain@stable
@@ -125,6 +196,16 @@ jobs:
 
       - name: Build the release program
         run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Check the Linux binary really is static (musl)
+        if: runner.os == 'Linux'
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          file "$BIN"
+          if file "$BIN" | grep -q 'dynamically linked'; then
+            echo "::error::Linux binary is dynamically linked - the musl build did not produce a static binary"
+            exit 1
+          fi
 
       - name: Pack the download for ${{ matrix.label }}
         shell: bash
@@ -279,6 +360,10 @@ jobs:
     name: Publish the GitHub release
     needs: build
     runs-on: ubuntu-latest
+    # Creating the release and uploading its assets needs write access to
+    # the repository contents; the token used below is secrets.GITHUB_TOKEN.
+    permissions:
+      contents: write
     steps:
       - name: Check out the code
         uses: actions/checkout@v4
@@ -304,7 +389,7 @@ jobs:
           cat > ../RELEASE_NOTES.md <<'EOF'
           ## ChimeraCraft downloads
 
-          **New in this version:** the program's cat-and-dog picture now shows everywhere the icon appears - it was checked and fixed so Windows installer shortcuts, the uninstall entry, the Linux menu icon and the program file itself all use the same picture (previously the installer and Linux icons still showed an older placeholder). All encoding features from earlier versions are unchanged.
+          **New in this version:** pushing the version tag now builds, packages and publishes everything automatically in one workflow run - no manual release script. The Linux downloads are now static musl builds (x86_64-unknown-linux-musl and aarch64-unknown-linux-musl) that run on any mainstream distro without depending on its libc; Windows (x64/x86/ARM64), macOS (Intel/Apple silicon) and the Linux .deb/.rpm installers are built as before. All encoding features are unchanged.
 
           Pick the file for your computer:
 
@@ -318,12 +403,12 @@ jobs:
           | `ChimeraCraft-<version>-windows-arm64.msi` | Windows ARM installer, as above |
           | `ChimeraCraft-<version>-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1-M4) |
           | `ChimeraCraft-<version>-macos-intel.tar.gz` | macOS on Intel Macs |
-          | `ChimeraCraft-<version>-linux-x64.tar.gz` | Linux 64-bit, portable - any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, ...) |
-          | `ChimeraCraft-<version>-linux-arm64.tar.gz` | Linux ARM64, portable (Raspberry Pi 5, ARM laptops/servers) |
+          | `ChimeraCraft-<version>-linux-x64.tar.gz` | Linux 64-bit, portable static-musl build (x86_64-unknown-linux-musl) - any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, ...) |
+          | `ChimeraCraft-<version>-linux-arm64.tar.gz` | Linux ARM64, portable static-musl build (aarch64-unknown-linux-musl) (Raspberry Pi 5, ARM laptops/servers) |
           | `ChimeraCraft-<version>-linux-x64.deb` / `-linux-arm64.deb` | Linux installer package for the Debian family (Debian, Ubuntu, Mint, Pop!_OS, Raspberry Pi OS) |
           | `ChimeraCraft-<version>-linux-x64.rpm` / `-linux-arm64.rpm` | Linux installer package for the Fedora family (Fedora, RHEL, Rocky, AlmaLinux) |
 
-          Linux distros without a .deb/.rpm package (Arch, Manjaro, openSUSE, etc.) use the portable .tar.gz build - unpack it and run ChimeraCraft, then install ffmpeg with your distro's package manager. Builds are made for Windows 10/11, recent macOS and current Linux distros; very old systems (Windows 7/8, pre-Catalina macOS) are not guaranteed - the 32-bit Windows build is the best bet for older 32-bit PCs.
+          Linux distros without a .deb/.rpm package (Arch, Manjaro, openSUSE, etc.) use the portable .tar.gz build - unpack it and run ChimeraCraft, then install ffmpeg with your distro's package manager. The Linux binary is statically linked (musl), but it still loads your distro's X11/Wayland and OpenGL (EGL/GL) libraries at runtime, so it needs a normal desktop session. Builds are made for Windows 10/11, recent macOS and current Linux distros; very old systems (Windows 7/8, pre-Catalina macOS) are not guaranteed: the current Rust windows-msvc toolchain and the eframe/winit/glutin stack are built against a modern Windows SDK, so Windows 10 is the practical minimum - the 32-bit Windows build is the best bet for older 32-bit PCs.
 
           Unzip/extract, then run `ChimeraCraft` (Windows: `ChimeraCraft.exe`).
 
@@ -342,6 +427,7 @@ jobs:
       - name: Publish the release on GitHub
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view "$VERSION" >/dev/null 2>&1; then
             gh release upload "$VERSION" dist/* --clobber

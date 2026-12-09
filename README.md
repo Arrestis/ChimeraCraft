@@ -3,6 +3,24 @@
 A desktop media encoder for converting audio and video: queue files, pick a
 preset, set the output, and press start.
 
+## What's new in 0.7.3
+
+- **Fully automatic releases**: pushing a version tag (for example
+  `v1.0.0`) now compiles, packages and publishes everything in one
+  GitHub Actions run (`.github/workflows/release.yml`) — no separate
+  manual release script. The workflow first checks its own syntax,
+  trigger, permissions and target list, then builds all seven targets
+  (Windows `.zip` for `x86_64-`, `i686-` and `aarch64-pc-windows-msvc`;
+  macOS `.tar.gz` for `x86_64-` and `aarch64-apple-darwin`; Linux
+  `.tar.gz` for `x86_64-` and `aarch64-unknown-linux-musl`), writes
+  `SHA256SUMS.txt`, and uploads every archive to the GitHub Release it
+  creates (`gh release create` / `gh release upload` with
+  `GITHUB_TOKEN`, `permissions: contents: write`).
+- **Portable Linux builds**: the Linux downloads are now static musl
+  binaries instead of distro-glibc builds, so they run on any mainstream
+  distribution. Each build checks that the binary really is statically
+  linked before packaging.
+
 ## What's new in 0.7.2
 
 - **The icon works everywhere**: the cat-and-dog picture was checked in
@@ -118,16 +136,25 @@ versions are built automatically for every platform — see
 | `…-windows-x64.msi` / `…-windows-x86.msi` / `…-windows-arm64.msi` | Windows installer packages (WiX) for the same three builds — install into Program Files with Start-menu and desktop shortcuts, or `msiexec /i <file> /qn` for a silent install |
 | `…-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1–M4) |
 | `…-macos-intel.tar.gz` | macOS on Intel Macs |
-| `…-linux-x64.tar.gz` / `…-linux-arm64.tar.gz` | Linux portable build — unpack and run, on any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, …) |
+| `…-linux-x64.tar.gz` / `…-linux-arm64.tar.gz` | Linux portable build (static musl binary, `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`) — unpack and run, on any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, …) |
 | `…-linux-x64.deb` / `…-linux-arm64.deb` | Linux installer package for the Debian family (Debian, Ubuntu, Mint, Pop!_OS, Raspberry Pi OS) |
 | `…-linux-x64.rpm` / `…-linux-arm64.rpm` | Linux installer package for the Fedora family (Fedora, RHEL, Rocky, AlmaLinux) |
 
 Linux distros without a `.deb`/`.rpm` package (Arch, Manjaro, openSUSE, …)
-use the portable `.tar.gz` build. Builds are made for Windows 10/11, recent
-macOS and current Linux distros; very old systems (Windows 7/8, pre-Catalina
-macOS) are not guaranteed — the 32-bit Windows build is the best bet for
-older 32-bit PCs. The PDF manual (`docs/ChimeraCraft-Manual.pdf`, included
-in every download) has a "Which download should I pick?" table.
+use the portable `.tar.gz` build. That binary is statically linked (musl),
+so it does not depend on the distro's libc — but winit/glutin still load
+the distro's X11/Wayland and OpenGL (EGL/GL) libraries at runtime, so a
+normal desktop session is required. Builds are made for Windows 10/11,
+recent macOS and current Linux distros; very old systems (Windows 7/8,
+pre-Catalina macOS) are not guaranteed — the 32-bit Windows build is the
+best bet for older 32-bit PCs. The Windows 7 limit comes from the
+toolchain and libraries, not from this app's own code (which uses no
+Windows-only APIs): the current stable Rust `windows-msvc` standard
+library and the eframe 0.27 / winit 0.29 / glutin stack (via
+`windows-sys`) are built against a modern Windows SDK, so Windows 10 is
+the practical minimum and Windows 7/8 are not tested. The PDF manual
+(`docs/ChimeraCraft-Manual.pdf`, included in every download) has a
+"Which download should I pick?" table.
 
 Unzip/extract the download for your system and run `ChimeraCraft`
 (Windows: `ChimeraCraft.exe`); the `.deb`/`.rpm` packages install it into
@@ -147,7 +174,7 @@ On Windows you can also build an `.msi` installer with the [WiX
 Toolset](https://wixtoolset.org/) v5 (`dotnet tool install --global wix`):
 point `BinDir` at a folder holding `ChimeraCraft.exe`, the manual PDF,
 `README.txt` and `LICENSE.txt` (a copy of `LICENSE`), then
-`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.7.2 -d BinDir=<folder> -o ChimeraCraft.msi`
+`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.7.3 -d BinDir=<folder> -o ChimeraCraft.msi`
 (`-arch x86` / `-arch arm64` for the other Windows builds). The release
 workflow builds all three `.msi` files automatically.
 
@@ -159,9 +186,13 @@ sudo apt install libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
   libxkbcommon-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
 ```
 
-Pushing a tag such as `v0.1.0` (or running the "Release ChimeraCraft"
-workflow manually) builds every platform version and publishes them as a
-GitHub release.
+Pushing a tag such as `v1.0.0` (or running the "Release ChimeraCraft"
+workflow manually) builds every platform version, packages the `.zip` /
+`.tar.gz` downloads (plus `.msi` / `.deb` / `.rpm` installers), writes
+`SHA256SUMS.txt`, and publishes them all as a GitHub release — all inside
+the workflow run, with no manual release script. For a local Linux musl
+build, install `musl-tools` and use
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --release --target x86_64-unknown-linux-musl`.
 
 ## License
 
