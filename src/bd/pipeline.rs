@@ -322,7 +322,9 @@ pub fn run(project: &mut BdProject, sources: &BdSources) -> BdReport {
                                                 path: p.to_string_lossy().to_string(),
                                                 bytes: laced.laced.len() as u64,
                                                 description: format!(
-                                                    "TrueHD+AC-3 laced ({} core frames, {:.2} s)",
+                                                    "TrueHD+AC-3 laced ({} TrueHD access units at {} Hz, {} core frames, {:.3} s; 75 PTS ticks per AU)",
+                                                    laced.truehd_aus,
+                                                    laced.truehd_rate,
                                                     laced.sync_map.len(),
                                                     laced.program_ms / 1000.0
                                                 ),
@@ -350,6 +352,7 @@ pub fn run(project: &mut BdProject, sources: &BdSources) -> BdReport {
                                         "Audio: paired TrueHD and AC-3 streams with a sync map ({} frames)",
                                         paired.sync_map.len()
                                     ));
+                                    report.warnings.extend(paired.warnings.clone());
                                     for p in [&thd, &ac3, &map] {
                                         report.files.push(OutputFile {
                                             role: "paired_audio".into(),
@@ -772,10 +775,17 @@ mod tests {
     #[test]
     fn truehd_and_core_are_laced_by_the_pipeline() {
         let dir = temp_dir("lace");
-        let mut thd = vec![0xf8, 0x72, 0x4e, 0x1f];
-        thd.resize(400, 1);
-        thd.extend([0xf8, 0x72, 0x4e, 0x1f]);
-        thd.resize(800, 2);
+        // 77 TrueHD access units of 40 bytes (20 words) = 64.17 ms at
+        // 48 kHz, a major sync (F8726FBA, 48 kHz code 0) on the first.
+        let mut thd = Vec::new();
+        for n in 0..77 {
+            let mut au = vec![0xa0, 20, 0x00, 0x00];
+            if n == 0 {
+                au.extend([0xf8, 0x72, 0x6f, 0xba, 0x00]);
+            }
+            au.resize(40, 0x55);
+            thd.extend(au);
+        }
         let thd_path = dir.join("main.thd");
         std::fs::write(&thd_path, &thd).unwrap();
         let ac3_path = dir.join("core.ac3");

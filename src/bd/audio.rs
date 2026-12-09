@@ -5,7 +5,7 @@
 //! Real encoders (AC-3/TrueHD/DTS) come from FFmpeg when its libraries are
 //! present - see `bd::ffmpeg` - while the native path here always works.
 
-use crate::bd::lacing::{parse_ac3_frames, split_truehd_blocks, AC3_BITRATES_KBPS};
+use crate::bd::lacing::{parse_ac3_frames, parse_truehd, AC3_BITRATES_KBPS};
 
 #[derive(Clone, Debug, Default)]
 pub struct WavAudio {
@@ -381,17 +381,21 @@ pub fn prepare_track(
             })
         }
         AudioCodec::TrueHd => {
-            let blocks = split_truehd_blocks(source).map_err(|e| e.to_string())?;
+            let st = parse_truehd(source).map_err(|e| e.to_string())?;
             let _ = AC3_BITRATES_KBPS;
+            warnings.extend(st.warnings.iter().cloned());
             Ok(PreparedAudio {
                 bytes: source.to_vec(),
-                sample_rate: target_rate,
+                sample_rate: st.sample_rate,
                 channels: expected_channels.min(6),
                 description: format!(
-                    "TrueHD {} ch {} Hz ({} major-sync blocks)",
+                    "TrueHD {} ch {} Hz ({} access units of {} samples = {:.3} s, {} major syncs)",
                     expected_channels.min(6),
-                    target_rate,
-                    blocks.len()
+                    st.sample_rate,
+                    st.aus.len(),
+                    st.samples_per_au(),
+                    st.duration_ms() / 1000.0,
+                    st.major_syncs
                 ),
                 warnings,
             })

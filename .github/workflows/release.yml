@@ -8,26 +8,37 @@ name: Release ChimeraCraft
 #   every archive to it (see the `publish` job, `gh release create/upload`
 #   with secrets.GITHUB_TOKEN; the top-level `permissions: contents: write`
 #   below is what allows that).
+#   Re-running the workflow or re-pushing a tag is safe: the release is
+#   created if missing or updated if present, every file is force-uploaded
+#   with `--clobber` (overwriting same-named assets), files an earlier
+#   build left behind are removed, and a final step re-uploads once more
+#   and checks the release against SHA256SUMS.txt.
 #
-#   Windows (zip, plus an installable .msi via WiX, packaging/windows/):
+#   Windows 10 / 11 (zip, plus an installable .msi via WiX, packaging/windows/):
 #     x86_64-pc-windows-msvc    (64-bit, windows-latest)
 #     i686-pc-windows-msvc      (32-bit, windows-latest, cross-compiled)
 #     aarch64-pc-windows-msvc   (ARM64, windows-11-arm)
 #   macOS (tar.gz, built on macos-latest - the Intel target cross-compiles):
 #     x86_64-apple-darwin, aarch64-apple-darwin
-#   Linux (tar.gz, STATIC musl binaries - no distro libc needed):
-#     x86_64-unknown-linux-musl   (ubuntu-22.04, native)
-#     aarch64-unknown-linux-musl  (ubuntu-24.04-arm, native)
-#   ...plus .deb/.rpm installer packages for the two Linux builds.
+#   Linux (glibc desktop distros; dynamically linked):
+#     x86_64-unknown-linux-gnu    (ubuntu-22.04, native, glibc 2.35 baseline)
+#     aarch64-unknown-linux-gnu   (ubuntu-22.04-arm, native, glibc 2.35)
+#     each as a portable .tar.gz PLUS native installers:
+#       .deb      (dpkg-deb)  - Debian, Ubuntu, Mint, Pop!_OS, Raspberry Pi OS
+#       .rpm      (rpmbuild)  - Fedora, RHEL, Rocky, AlmaLinux, openSUSE
+#       .AppImage (linuxdeploy + its AppImage plugin) - any glibc distro
 #
 # Compatibility notes (also in README.md "Downloads"):
-#   * Windows 7/8 are NOT guaranteed: the current stable Rust windows-msvc
-#     std and the eframe 0.27 / winit 0.29 / glutin / windows-sys stack are
-#     built against a modern Windows SDK, so Windows 10 is the practical
-#     floor. The i686 build still exists for 32-bit PCs.
-#   * The static Linux binary itself needs no libc, but winit/glutin load
-#     the distro's X11/Wayland/EGL/GL libraries at runtime (dlopen), so a
-#     normal desktop session is still required.
+#   * Windows 10 is the minimum: current stable Rust's *-pc-windows-msvc
+#     targets require Windows 10+, and so do eframe 0.27 / winit 0.29 /
+#     glutin / windows-sys.
+#   * Linux: the binary links glibc (built on Ubuntu 22.04, so it runs on
+#     glibc 2.35+ distros: Ubuntu 22.04+, Debian 12+, Fedora 36+, RHEL 10).
+#     winit and glutin load X11 / Wayland / xkbcommon / EGL / GL from the
+#     system at runtime (dlopen), so the installers declare those as
+#     package dependencies and the AppImage leaves them to the host (the
+#     graphics driver must always come from the system). The GUI is
+#     eframe + glow (OpenGL) with no GTK or WebKit, so neither is needed.
 #
 # Run it by pushing a version tag (e.g. v1.0.0) or manually from the
 # Actions tab ("Run workflow") and typing the tag to create.
@@ -41,10 +52,16 @@ on:
       tag:
         description: "Release tag to create, e.g. v0.1.0"
         required: true
-        default: "v0.7.3"
+        default: "v0.8.0"
 
 permissions:
   contents: write
+
+# One release run per tag at a time: a re-pushed tag or a manual re-run
+# queues behind the current one instead of racing it on the same assets.
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
   # Parse this workflow and check the target list before spending build
@@ -73,17 +90,41 @@ jobs:
               'x86_64-pc-windows-msvc', 'i686-pc-windows-msvc',
               'aarch64-pc-windows-msvc',
               'x86_64-apple-darwin', 'aarch64-apple-darwin',
-              'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl',
+              'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
           }
           assert targets == expected, targets ^ expected
+          runners = {
+              'windows-latest', 'windows-11-arm', 'macos-latest',
+              'ubuntu-22.04', 'ubuntu-22.04-arm',
+          }
           for row in matrix:
-              assert row['os'] and row['package'] in ('zip', 'tar.gz'), row
+              assert row['os'] in runners, row
+              assert row['package'] in ('zip', 'tar.gz'), row
+              want = 'zip' if 'windows' in row['target'] else 'tar.gz'
+              assert row['package'] == want, row
+              if 'linux' in row['target']:
+                  assert row.get('appimage_arch') and row.get('deb_arch') and row.get('rpm_arch'), row
+          steps = ' '.join(str(s.get('run', '')) for s in doc['jobs']['build']['steps'])
+          for tool in ('dpkg-deb', 'rpmbuild', 'linuxdeploy', 'libwayland-dev', 'libxkbcommon-dev', 'libgl1-mesa-dev', 'libegl1-mesa-dev'):
+              assert tool in steps, tool
+          uploads = doc['jobs']['build']['steps'][-1]['with']['path']
+          for ext in ('zip', 'msi', 'tar.gz', 'deb', 'rpm', 'AppImage'):
+              assert f'dist/*.{ext}' in uploads, ext
           publish = doc['jobs']['publish']
           assert publish['needs'] == 'build', publish
-          text = publish['steps'][-1]['run']
-          assert 'gh release create' in text and 'gh release upload' in text
+          assert publish['permissions']['contents'] == 'write', publish
+          text = ' '.join(str(s.get('run', '')) for s in publish['steps'])
+          for piece in ('gh release create', 'gh release edit', 'gh release upload',
+                        '--clobber', 'gh release delete-asset', 'sha256sum -c'):
+              assert piece in text, piece
+          assert 'GITHUB_TOKEN' in str(publish['steps']), 'token'
+          assert doc['concurrency']['cancel-in-progress'] is False, doc['concurrency']
+          save = doc['jobs']['build']['steps'][-1]['with']
+          assert save.get('overwrite') is True, save
           print('workflow OK: tag trigger, contents: write, 7 targets,')
-          print('zip/tar.gz packaging and in-workflow release upload present')
+          print('zip/tar.gz packaging, .deb/.rpm/.AppImage installers,')
+          print('Linux GUI libraries and in-workflow create-or-update release')
+          print('with force upload (--clobber), stale-asset cleanup and verify present')
           for row in matrix:
               print(f"  {row['target']:32} {row['os']:18} .{row['package']}")
           PY
@@ -136,22 +177,24 @@ jobs:
             native: false
           - label: linux-x64
             os: ubuntu-22.04
-            target: x86_64-unknown-linux-musl
+            target: x86_64-unknown-linux-gnu
             bin_name: chimeracraft
             out_name: ChimeraCraft
             package: tar.gz
             native: true
             deb_arch: amd64
             rpm_arch: x86_64
+            appimage_arch: x86_64
           - label: linux-arm64
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+            os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
             bin_name: chimeracraft
             out_name: ChimeraCraft
             package: tar.gz
             native: true
             deb_arch: arm64
             rpm_arch: aarch64
+            appimage_arch: aarch64
     steps:
       - name: Check out the code
         uses: actions/checkout@v4
@@ -169,29 +212,20 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
+          # Headers/libraries for eframe 0.27 (winit 0.29 + glutin + glow):
+          # X11 (x11, xcursor, xrandr, xi, xkbcommon-x11), Wayland
+          # (wayland-client/cursor/egl, xkbcommon) and Mesa OpenGL/EGL.
+          # No GTK or WebKit: the app has no native file dialog or webview.
+          # Packaging tools: dpkg-deb (preinstalled), rpm (rpmbuild),
+          # file, desktop-file-utils (validates the .desktop entry) and
+          # squashfs/zsync support for linuxdeploy's AppImage output.
           sudo apt-get install -y \
-            pkg-config \
-            musl-tools \
-            rpm \
-            libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
-            libxkbcommon-dev libwayland-dev \
-            libgl1-mesa-dev libegl1-mesa-dev
-          # The Linux targets are static musl builds.
-          # (winit's X11 backend is pure-Rust x11rb and its Wayland backend
-          # dlopens libwayland-client, and glutin dlopens EGL/GL, so no
-          # glibc libraries are linked into the binary; the dev packages
-          # above are only needed for the .deb/.rpm metadata.)
-          # Linking: on x86_64 the current Rust musl target is
-          # self-contained, so rustc's default linker (cc driving the
-          # bundled musl objects) is used - forcing musl-gcc there made
-          # the test binary segfault at startup in CI (run 48233824203),
-          # while the ARM64 musl build linked with musl-gcc passed.
-          # So only the aarch64 target gets musl-gcc as its linker.
-          upper=$(printf '%s' '${{ matrix.target }}' | tr 'abcdefghijklmnopqrstuvwxyz-' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ_')
-          echo "CC_${upper}=musl-gcc" >> "$GITHUB_ENV"
-          if [ '${{ matrix.target }}' = 'aarch64-unknown-linux-musl' ]; then
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
-          fi
+            build-essential pkg-config file rpm desktop-file-utils \
+            libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev wayland-protocols \
+            libgl1-mesa-dev libegl1-mesa-dev \
+            squashfs-tools zsync
 
       - name: Install Rust for ${{ matrix.target }}
         uses: dtolnay/rust-toolchain@stable
@@ -205,15 +239,19 @@ jobs:
       - name: Build the release program
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Check the Linux binary really is static (musl)
+      - name: Check the Linux binary (dynamic glibc, oldest glibc needed)
         if: runner.os == 'Linux'
         run: |
           BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
           file "$BIN"
-          if file "$BIN" | grep -q 'dynamically linked'; then
-            echo "::error::Linux binary is dynamically linked - the musl build did not produce a static binary"
-            exit 1
+          file "$BIN" | grep -q 'dynamically linked' || {
+            echo "::error::expected a dynamically linked glibc binary"; exit 1; }
+          echo "Linked libraries:"; ldd "$BIN"
+          if ldd "$BIN" | grep -q 'not found'; then
+            echo "::error::a linked library is missing"; exit 1
           fi
+          echo "Newest glibc symbol version required:"
+          objdump -T "$BIN" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
 
       - name: Pack the download for ${{ matrix.label }}
         shell: bash
@@ -290,7 +328,7 @@ jobs:
           Priority: optional
           Architecture: ${{ matrix.deb_arch }}
           Maintainer: ChimeraCraft
-          Depends: libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libwayland-client0, libgl1, libegl1
+          Depends: libc6 (>= 2.35), libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libgl1, libegl1
           Recommends: ffmpeg
           Description: ChimeraCraft media encoder
            Convert audio and video between formats using a queue, presets
@@ -308,7 +346,9 @@ jobs:
           Summary:        ChimeraCraft desktop media encoder
           License:        GPL-3.0-or-later
           BuildArch:      %{chimerarch}
-          Requires:       libX11 libXcursor libXrandr libXi libxkbcommon libwayland-client mesa-libGL mesa-libEGL
+          # glibc/libgcc requirements are added automatically by rpmbuild;
+          # these are the libraries winit/glutin load at runtime (dlopen).
+          Requires:       libX11 libX11-xcb libXcursor libXrandr libXi libxkbcommon libxkbcommon-x11 libwayland-client libwayland-cursor libwayland-egl mesa-libGL mesa-libEGL
           Recommends:     ffmpeg
 
           %description
@@ -351,6 +391,52 @@ jobs:
           cp "$PWD"/rpmbuild/RPMS/${{ matrix.rpm_arch }}/chimeracraft-*.rpm \
             "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.rpm"
 
+      - name: Pack the Linux AppImage (linuxdeploy)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.appimage_arch }}
+          # Run the tool AppImages without FUSE (not available on runners).
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          desktop-file-validate packaging/linux/chimeracraft.desktop
+          mkdir -p tools
+          base=https://github.com/linuxdeploy
+          curl -fsSL -o tools/linuxdeploy \
+            "$base/linuxdeploy/releases/download/continuous/linuxdeploy-${ARCH}.AppImage"
+          curl -fsSL -o tools/linuxdeploy-plugin-appimage \
+            "$base/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-${ARCH}.AppImage"
+          chmod +x tools/*
+          export PATH="$PWD/tools:$PATH"
+          # AppDir: the binary, its desktop entry and icon, docs/licence.
+          # linuxdeploy copies any non-system shared libraries the binary
+          # links; glibc, X11/Wayland, EGL/GL and the graphics driver are
+          # deliberately left to the host (its excludelist), which is what
+          # makes the AppImage start cleanly on Ubuntu, Fedora, etc.
+          mkdir -p AppDir/usr/share/doc/chimeracraft AppDir/usr/share/licenses/chimeracraft
+          cp docs/ChimeraCraft-Manual.pdf README.md AppDir/usr/share/doc/chimeracraft/
+          cp LICENSE AppDir/usr/share/licenses/chimeracraft/LICENSE
+          LDAI_OUTPUT="dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.AppImage" \
+          OUTPUT="dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.AppImage" \
+          linuxdeploy --appdir AppDir \
+            --executable "$BIN" \
+            --desktop-file packaging/linux/chimeracraft.desktop \
+            --icon-file packaging/linux/chimeracraft.png \
+            --output appimage
+          # Older plugin builds ignore LDAI_OUTPUT/OUTPUT: move whatever
+          # AppImage they wrote to the release name.
+          OUT="dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.AppImage"
+          if [ ! -f "$OUT" ]; then
+            mv "$(ls -t ./*.AppImage | head -1)" "$OUT"
+          fi
+          chmod +x "$OUT"
+          ls -la "$OUT"
+          "$OUT" --appimage-extract >/dev/null
+          test -x squashfs-root/usr/bin/chimeracraft
+          test -f squashfs-root/chimeracraft.desktop
+          echo "AppImage contents OK"
+
       - name: Save the download
         uses: actions/upload-artifact@v4
         with:
@@ -361,8 +447,12 @@ jobs:
             dist/*.tar.gz
             dist/*.deb
             dist/*.rpm
+            dist/*.AppImage
           if-no-files-found: error
           retention-days: 30
+          # "Re-run jobs" replaces the earlier attempt's artifact of the
+          # same name instead of failing on the duplicate.
+          overwrite: true
 
   publish:
     name: Publish the GitHub release
@@ -397,7 +487,14 @@ jobs:
           cat > ../RELEASE_NOTES.md <<'EOF'
           ## ChimeraCraft downloads
 
-          **New in this version:** pushing the version tag now builds, packages and publishes everything automatically in one workflow run - no manual release script. The Linux downloads are now static musl builds (x86_64-unknown-linux-musl and aarch64-unknown-linux-musl) that run on any mainstream distro without depending on its libc; Windows (x64/x86/ARM64), macOS (Intel/Apple silicon) and the Linux .deb/.rpm installers are built as before. All encoding features are unchanged.
+          **New in this version:**
+          - Video preview while encoding: the Encoding panel shows a live picture of the video at the point the encode has reached, and "Larger preview" opens it in its own window.
+          - Closing ChimeraCraft now also stops any conversion it was running.
+          - The program icon no longer loses its picture: the Windows title bar, taskbar and Alt+Tab icons are set from the icon inside the .exe and restored if anything resets them, the icon file uses the Windows-recommended layout (bitmap small sizes, PNG only at 256), and on Linux the window now matches its menu entry so the dock shows the picture too.
+          - Linux downloads are now standard glibc builds (x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu), with .deb, .rpm and a new AppImage, so graphics and windowing libraries load cleanly on Ubuntu, Fedora and similar distros.
+          - Blu-ray builds can be handed straight to DiscCraft for burning (Send to DiscCraft writes a .disccraft.json sheet and opens DiscCraft).
+          - The Dolby TrueHD lacer walks every access unit with exact timing (1/1200 s per unit, 75 ticks of the 90 kHz clock, realigning with the AC-3 core every 192 units).
+          - Preset groups start closed.
 
           Pick the file for your computer:
 
@@ -411,12 +508,13 @@ jobs:
           | `ChimeraCraft-<version>-windows-arm64.msi` | Windows ARM installer, as above |
           | `ChimeraCraft-<version>-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1-M4) |
           | `ChimeraCraft-<version>-macos-intel.tar.gz` | macOS on Intel Macs |
-          | `ChimeraCraft-<version>-linux-x64.tar.gz` | Linux 64-bit, portable static-musl build (x86_64-unknown-linux-musl) - any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, ...) |
-          | `ChimeraCraft-<version>-linux-arm64.tar.gz` | Linux ARM64, portable static-musl build (aarch64-unknown-linux-musl) (Raspberry Pi 5, ARM laptops/servers) |
-          | `ChimeraCraft-<version>-linux-x64.deb` / `-linux-arm64.deb` | Linux installer package for the Debian family (Debian, Ubuntu, Mint, Pop!_OS, Raspberry Pi OS) |
-          | `ChimeraCraft-<version>-linux-x64.rpm` / `-linux-arm64.rpm` | Linux installer package for the Fedora family (Fedora, RHEL, Rocky, AlmaLinux) |
+          | `ChimeraCraft-<version>-linux-x64.deb` / `-linux-arm64.deb` | Linux installer for the Debian family (Debian 12+, Ubuntu 22.04+, Mint, Pop!_OS, Raspberry Pi OS) - pulls in the X11/Wayland/OpenGL libraries it needs |
+          | `ChimeraCraft-<version>-linux-x64.rpm` / `-linux-arm64.rpm` | Linux installer for the Fedora family (Fedora 36+, RHEL, Rocky, AlmaLinux, openSUSE) - as above |
+          | `ChimeraCraft-<version>-linux-x64.AppImage` / `-linux-arm64.AppImage` | Linux, any glibc 2.35+ desktop distro: make it executable and double-click, nothing to install |
+          | `ChimeraCraft-<version>-linux-x64.tar.gz` | Linux 64-bit portable build (x86_64-unknown-linux-gnu, dynamically linked against glibc 2.35+) |
+          | `ChimeraCraft-<version>-linux-arm64.tar.gz` | Linux ARM64 portable build (aarch64-unknown-linux-gnu) (Raspberry Pi 5, ARM laptops) |
 
-          Linux distros without a .deb/.rpm package (Arch, Manjaro, openSUSE, etc.) use the portable .tar.gz build - unpack it and run ChimeraCraft, then install ffmpeg with your distro's package manager. The Linux binary is statically linked (musl), but it still loads your distro's X11/Wayland and OpenGL (EGL/GL) libraries at runtime, so it needs a normal desktop session. Builds are made for Windows 10/11, recent macOS and current Linux distros; very old systems (Windows 7/8, pre-Catalina macOS) are not guaranteed: the current Rust windows-msvc toolchain and the eframe/winit/glutin stack are built against a modern Windows SDK, so Windows 10 is the practical minimum - the 32-bit Windows build is the best bet for older 32-bit PCs.
+          Linux builds are standard glibc programs built on Ubuntu 22.04, so they run on distros with glibc 2.35 or newer. They load your system's X11/Wayland and OpenGL (EGL/GL) libraries, which every desktop session already has; the .deb/.rpm installers list them as dependencies. Windows builds need Windows 10 or 11 (current Rust and the windowing libraries require Windows 10+); the 32-bit build is for 32-bit Windows 10.
 
           Unzip/extract, then run `ChimeraCraft` (Windows: `ChimeraCraft.exe`).
 
@@ -432,16 +530,71 @@ jobs:
           choose **Open** to allow it. `SHA256SUMS.txt` lists checksums for every file.
           EOF
 
-      - name: Publish the release on GitHub
+      # Create-or-update + force upload. Safe to run any number of times
+      # for the same tag (re-run workflow, re-pushed tag, manual dispatch):
+      #   1. create the release if it is missing, otherwise refresh its
+      #      title and notes;
+      #   2. upload every file with --clobber, which replaces an existing
+      #      asset of the same name instead of failing on the duplicate;
+      #   3. delete assets this run did not produce (e.g. files renamed
+      #      since an earlier build of the same tag), so the release ends
+      #      up holding exactly this build.
+      - name: Publish the release on GitHub (create or update, force upload)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" dist/* --clobber
+            echo "Release $VERSION already exists: refreshing it and overwriting its files."
+            gh release edit "$VERSION" \
+              --title "ChimeraCraft $VERSION" \
+              --notes-file RELEASE_NOTES.md
           else
-            gh release create "$VERSION" dist/* \
+            echo "Creating release $VERSION."
+            gh release create "$VERSION" \
               --title "ChimeraCraft $VERSION" \
               --notes-file RELEASE_NOTES.md \
-              --target "${{ github.sha }}"
+              --target "$TARGET_SHA" \
+            || gh release view "$VERSION" >/dev/null  # created meanwhile: fine
           fi
+          for attempt in 1 2 3; do
+            if gh release upload "$VERSION" dist/* --clobber; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::upload failed three times"; exit 1
+            fi
+            echo "Upload attempt $attempt failed - retrying in 15 s"; sleep 15
+          done
+          (cd dist && ls -1) | sort > local-assets.txt
+          gh release view "$VERSION" --json assets -q '.assets[].name' | sort > remote-assets.txt
+          comm -13 local-assets.txt remote-assets.txt | while IFS= read -r stale; do
+            [ -n "$stale" ] || continue
+            echo "Removing stale asset from an earlier build: $stale"
+            gh release delete-asset "$VERSION" "$stale" --yes
+          done
+
+      # Proof that re-uploading overwrites cleanly: upload the checksum list
+      # a second time with --clobber (must replace it, not fail or add a
+      # duplicate), then check the release holds exactly this run's files
+      # and that every downloaded file matches SHA256SUMS.txt.
+      - name: Verify re-upload overwrites and the release matches this build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release upload "$VERSION" dist/SHA256SUMS.txt --clobber
+          (cd dist && ls -1) | sort > local-assets.txt
+          gh release view "$VERSION" --json assets -q '.assets[].name' | sort > remote-assets.txt
+          if [ -n "$(uniq -d remote-assets.txt)" ]; then
+            echo "::error::duplicate asset names on the release"; exit 1
+          fi
+          diff -u local-assets.txt remote-assets.txt
+          rm -rf verify && mkdir verify
+          gh release download "$VERSION" --dir verify --clobber
+          (cd verify && sha256sum -c SHA256SUMS.txt)
+          echo "Release $VERSION holds exactly $(wc -l < remote-assets.txt) files, all matching SHA256SUMS.txt."

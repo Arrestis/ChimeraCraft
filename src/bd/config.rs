@@ -532,9 +532,10 @@ impl fmt::Display for LacingMode {
 #[serde(default)]
 pub struct LacingConfig {
     pub mode: LacingMode,
-    /// Nominal TrueHD access-unit duration. TrueHD AUs are 40-sample
-    /// units at 48 kHz (1/1200 s); a real decoder refines this, but the
-    /// lacer keeps sync with the AC-3 clock either way.
+    /// TrueHD access-unit duration: always exactly 1/1200 s in the 48 kHz
+    /// family (40/80/160 samples at 48/96/192 kHz = 75 ticks of the 90 kHz
+    /// PTS clock). The lacer reads each AU's real length and rate from the
+    /// stream itself; this value is shown for reference.
     pub truehd_au_ms: f32,
     /// Interleave the core AC-3 frame after each TrueHD group.
     pub keep_core_in_sync: bool,
@@ -670,6 +671,10 @@ pub struct OutputConfig {
     pub disc_name: String,
     /// Copy the video elementary stream when no encoder library is found.
     pub copy_video_when_no_encoder: bool,
+    /// DiscCraft program used to burn the built files (empty = find it).
+    pub disccraft_path: String,
+    /// Hand the build to DiscCraft automatically when it succeeds.
+    pub send_to_disccraft_after_build: bool,
 }
 
 impl Default for OutputConfig {
@@ -682,6 +687,8 @@ impl Default for OutputConfig {
             write_chapters: true,
             disc_name: "BDMV".into(),
             copy_video_when_no_encoder: true,
+            disccraft_path: String::new(),
+            send_to_disccraft_after_build: false,
         }
     }
 }

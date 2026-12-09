@@ -63,6 +63,12 @@ struct Args {
     /// Open the Install FFmpeg window on start (for screenshots/tests).
     #[arg(long, hide = true)]
     test_ffmpeg_install: bool,
+
+    /// Start encoding a job on launch to show the live preview (for
+    /// screenshots/tests). MEDIA_ENCODER_PREVIEW_SOURCE picks the video;
+    /// MEDIA_ENCODER_PREVIEW_WINDOW=1 also opens the larger preview window.
+    #[arg(long, hide = true)]
+    test_preview: bool,
 }
 
 // ---------- colours ----------
@@ -1620,7 +1626,7 @@ fn default_preset_rows() -> Vec<PresetRow> {
         pf("H.265 Phone 1080p", 2, "H.265 (HEVC)", "1920x1080", "25 fps", "8000 kbps", TGT, "AAC", "Stereo (2.0)", 256, 48000),
         // ---- DVD & Blu-ray: visible rows stay "Blu-ray" / "DVD" like the
         // captured window; the quality tiers live inside those groups. ----
-        g("DVD & Blu-ray", 1, true),
+        g("DVD & Blu-ray", 1, false),
         g("Blu-ray", 2, false),
         pf("Blu-ray 1080p Highest Quality", 3, "Blu-ray", "1920x1080", "23.976 fps", "40000 kbps", TGT2, "LPCM Lossless (Blu-ray)", "5.1 Surround", 0, 48000),
         pf("Blu-ray 1080p High Quality", 3, "Blu-ray", "1920x1080", "25 fps", "25000 kbps", TGT, "AC-3 (Dolby Digital)", "5.1 Surround", 640, 48000),
@@ -1650,7 +1656,7 @@ fn default_preset_rows() -> Vec<PresetRow> {
         pfa("DVD PAL for DiscCraft (split to fit DVD-9)", 3, "MPEG-2 DVD", "720x576", "25 fps", "7000 kbps", TGT2, "AC-3 (Dolby Digital)", "5.1 Surround", 448, 48000, "Split to fit disc size", "DVD-9 (8.5 GB)", 0, "DiscCraft"),
         pfa("Blu-ray 1080p for DiscCraft (split to fit BD-50)", 3, "Blu-ray", "1920x1080", "23.976 fps", "25000 kbps", TGT2, "LPCM Lossless (Blu-ray)", "5.1 Surround", 0, 48000, "Split to fit disc size", "BD-50 (50 GB)", 0, "DiscCraft"),
         pfa("UHD Blu-ray for DiscCraft (split to fit BD-100)", 3, "Blu-ray UHD 4K", "3840x2160", "23.976 fps", "60000 kbps", TGT2, "TrueHD Lossless (copy from source)", "5.1 Surround", 0, 48000, "Split to fit disc size", "UHD BD-100 (100 GB)", 0, "DiscCraft"),
-        g("Image Sequence", 1, true),
+        g("Image Sequence", 1, false),
         leaf("Bitmap", 2, "PNG Sequence"),
         leaf("DPX", 2, "DPX Sequence"),
         leaf("GIF", 2, "GIF"),
@@ -1668,9 +1674,9 @@ fn default_preset_rows() -> Vec<PresetRow> {
         pf("WebM VP9 4K Highest Quality", 2, "WebM (VP9)", "3840x2160", "25 fps", "-", VBR_MAX, "Opus", "5.1 Surround", 256, 48000),
         pf("Apple ProRes Master", 2, "Apple ProRes", "1920x1080", "25 fps", "-", VBR_MAX, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
         pf("DNxHR Master", 2, "DNxHR (MOV)", "1920x1080", "25 fps", "-", VBR_MAX, "WAV PCM 24-bit", "Stereo (2.0)", 0, 48000),
-        g("Web Video", 1, true),
+        g("Web Video", 1, false),
         leaf("DG Fast Channel", 2, "H.264"),
-        g("Flash", 1, true),
+        g("Flash", 1, false),
         p("Match Source Attributes (High Quality)", 2, "F4V", "1024x768", "var. fps", "3000 kbps"),
         p("Match Source Attributes (High Quality)", 2, "FLV", "1024x768", "var. fps", "-"),
         p("Match Source Attributes (Medium Quality)", 2, "F4V", "1024x768", "var. fps", "1500 kbps"),
@@ -1715,6 +1721,9 @@ struct App {
     paused: bool,
     simulated: bool,
     rx: Option<mpsc::Receiver<EncodeMsg>>,
+    /// Live picture of the video while it encodes (Encoding panel and
+    /// the larger Encoding Preview window).
+    preview: EncodePreview,
     pending_finish: Option<bool>,
     ffmpeg_available: bool,
     /// Full path (or PATH name) of the ffmpeg/ffprobe found at startup,
@@ -2013,6 +2022,7 @@ impl App {
             paused: false,
             simulated: true,
             rx: None,
+            preview: EncodePreview::default(),
             pending_finish: None,
             ffmpeg_available,
             ffmpeg_path,
@@ -2315,6 +2325,10 @@ impl App {
         }
         if test_bd {
             app.bd.open = true;
+            // MEDIA_ENCODER_BD_TAB=3 opens the Output tab (DiscCraft hand-off).
+            if let Some(t) = std::env::var("MEDIA_ENCODER_BD_TAB").ok().and_then(|v| v.parse().ok()) {
+                app.bd.tab = t;
+            }
         }
         if test_ffmpeg_install {
             app.ffmpeg_install_open = true;
@@ -2530,6 +2544,71 @@ impl App {
             self.simulated = true;
             self.rx = None;
         }
+    }
+
+    /// Keep the live encoding preview up to date: pick up a finished
+    /// frame grab, and start the next one every PREVIEW_REFRESH_SECS.
+    fn update_preview(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.current else {
+            let open = self.preview.window_open;
+            self.preview = EncodePreview { window_open: open, ..Default::default() };
+            return;
+        };
+        if self.preview.job != Some(idx) {
+            let open = self.preview.window_open;
+            self.preview = EncodePreview { window_open: open, job: Some(idx), ..Default::default() };
+        }
+        if let Some(rx) = &self.preview.rx {
+            match rx.try_recv() {
+                Ok(Ok(f)) => {
+                    self.preview.duration = f.duration;
+                    self.preview.frame_secs = f.at_secs;
+                    let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+                    match &mut self.preview.texture {
+                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                        None => self.preview.texture = Some(ctx.load_texture("encode-preview", img, egui::TextureOptions::LINEAR)),
+                    }
+                    self.preview.rx = None;
+                }
+                Ok(Err(d)) => {
+                    self.preview.duration = d;
+                    if self.preview.texture.is_none() {
+                        self.preview.no_video = true;
+                    }
+                    self.preview.rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.preview.rx = None,
+            }
+        }
+        if self.simulated || self.paused || self.preview.no_video || self.preview.rx.is_some() {
+            return;
+        }
+        let Some(job) = self.jobs.get(idx) else { return };
+        if !job.export_video || !Path::new(&job.source).is_file() {
+            return;
+        }
+        let due = self
+            .preview
+            .last_request
+            .map(|t| t.elapsed().as_secs_f32() >= PREVIEW_REFRESH_SECS)
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.preview.last_request = Some(std::time::Instant::now());
+        let (tx, rx) = mpsc::channel();
+        let ffmpeg = self.ffmpeg_path.clone().unwrap_or_else(|| "ffmpeg".into());
+        let ffprobe = self.ffprobe_path.clone().unwrap_or_default();
+        let source = job.source.clone();
+        let progress = self.progress;
+        let duration = self.preview.duration;
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(grab_preview_frame(&ffmpeg, &ffprobe, &source, progress, duration));
+            repaint.request_repaint();
+        });
+        self.preview.rx = Some(rx);
     }
 
     fn finish_current(&mut self, success: bool) {
@@ -5221,6 +5300,7 @@ fn run_ffmpeg_pass(exe: &str, args: &[String], total_secs: f32, offset: f32, sca
         Ok(c) => c,
         Err(_) => return false,
     };
+    let _running = RunningChild::register(child.id());
     let mut total = total_secs;
     let mut last_permille: i32 = -1;
     let keep_going = if let Some(stderr) = child.stderr.take() {
@@ -6324,6 +6404,175 @@ fn segment_secs_for_part_size(src_size: u64, duration_secs: f32, part_bytes: u64
 
 /// Duration of a file via ffprobe when available, else the built-in
 /// MP4 box reader (0 = unknown).
+// ---------- ffmpeg processes still running ----------
+
+/// Process ids of the ffmpeg runs in progress, so closing the program
+/// stops them too instead of leaving a conversion running unseen.
+static RUNNING_FFMPEG: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers an ffmpeg process while it runs; forgets it when dropped.
+struct RunningChild(u32);
+
+impl RunningChild {
+    fn register(pid: u32) -> Self {
+        if let Ok(mut v) = RUNNING_FFMPEG.lock() {
+            v.push(pid);
+        }
+        RunningChild(pid)
+    }
+}
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        if let Ok(mut v) = RUNNING_FFMPEG.lock() {
+            v.retain(|p| *p != self.0);
+        }
+    }
+}
+
+/// Stop every ffmpeg run this program started (called when it closes).
+fn stop_running_ffmpeg() {
+    let pids: Vec<u32> = RUNNING_FFMPEG.lock().map(|v| v.clone()).unwrap_or_default();
+    for pid in pids {
+        #[cfg(target_os = "windows")]
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        #[cfg(not(target_os = "windows"))]
+        let _ = Command::new("kill")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+// ---------- live video preview while encoding ----------
+
+/// One preview picture grabbed from the source by ffmpeg.
+struct PreviewFrame {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    at_secs: f32,
+    duration: f32,
+}
+
+/// The Encoding panel's live preview: a picture of the video at the
+/// point the encode has reached, refreshed every couple of seconds.
+#[derive(Default)]
+struct EncodePreview {
+    texture: Option<egui::TextureHandle>,
+    /// A frame being grabbed in the background (Err carries the
+    /// duration when no picture could be made, e.g. audio-only files).
+    rx: Option<mpsc::Receiver<Result<PreviewFrame, f32>>>,
+    job: Option<usize>,
+    duration: f32,
+    frame_secs: f32,
+    last_request: Option<std::time::Instant>,
+    no_video: bool,
+    /// The larger "Encoding Preview" window is open.
+    window_open: bool,
+}
+
+/// How often a new preview picture is grabbed while encoding.
+const PREVIEW_REFRESH_SECS: f32 = 1.5;
+
+/// Grab the frame at `progress` (0..1) of `source` as a small RGBA picture.
+/// Runs on a background thread; never touches the file being written.
+fn grab_preview_frame(ffmpeg: &str, ffprobe: &str, source: &str, progress: f32, known_duration: f32) -> Result<PreviewFrame, f32> {
+    let duration = if known_duration > 0.0 {
+        known_duration
+    } else {
+        probe_duration_secs(source, ffprobe)
+    };
+    let at = preview_seek_secs(duration, progress);
+    let out = Command::new(ffmpeg)
+        .args([
+            "-hide_banner", "-loglevel", "error",
+            "-ss", &format!("{:.3}", at),
+            "-i", source,
+            "-frames:v", "1", "-an", "-sn",
+            "-vf", "scale=480:-2",
+            "-f", "image2pipe", "-vcodec", "png", "-",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = out else { return Err(duration) };
+    if out.stdout.is_empty() {
+        return Err(duration);
+    }
+    match image::load_from_memory(&out.stdout) {
+        Ok(img) => {
+            let img = img.to_rgba8();
+            let (width, height) = img.dimensions();
+            Ok(PreviewFrame { rgba: img.into_raw(), width, height, at_secs: at, duration })
+        }
+        Err(_) => Err(duration),
+    }
+}
+
+/// Where to grab the preview picture: the encode's position, kept half
+/// a second before the end so the last frame still decodes.
+fn preview_seek_secs(duration: f32, progress: f32) -> f32 {
+    if duration <= 0.0 {
+        return 0.0;
+    }
+    (duration * progress.clamp(0.0, 1.0)).min((duration - 0.5).max(0.0))
+}
+
+/// Draw the preview into `rect`: the real picture (aspect kept), a
+/// colour-bar test picture in preview mode (no ffmpeg), or a note.
+fn draw_encode_preview(painter: &egui::Painter, rect: Rect, pv: &EncodePreview, progress: f32, simulated: bool, pal: &Palette) {
+    painter.rect_filled(rect, 3.0, Color32::from_rgb(0x02, 0x06, 0x0c));
+    if let Some(tex) = &pv.texture {
+        let size = tex.size_vec2();
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        let img = Rect::from_center_size(rect.center(), size * scale);
+        painter.image(tex.id(), img, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+    } else if simulated {
+        // Test picture: seven colour bars with a playhead at the progress.
+        let bars = [
+            Color32::from_rgb(0xc0, 0xc0, 0xc0), Color32::from_rgb(0xc0, 0xc0, 0x00),
+            Color32::from_rgb(0x00, 0xc0, 0xc0), Color32::from_rgb(0x00, 0xc0, 0x00),
+            Color32::from_rgb(0xc0, 0x00, 0xc0), Color32::from_rgb(0xc0, 0x00, 0x00),
+            Color32::from_rgb(0x00, 0x00, 0xc0),
+        ];
+        let inner = rect.shrink(1.0);
+        let bw = inner.width() / bars.len() as f32;
+        let bars_h = inner.height() * 0.72;
+        for (i, c) in bars.iter().enumerate() {
+            let r = Rect::from_min_size(egui::pos2(inner.min.x + bw * i as f32, inner.min.y), Vec2::new(bw + 0.5, bars_h));
+            painter.rect_filled(r, 0.0, *c);
+        }
+        let x = inner.min.x + inner.width() * progress.clamp(0.0, 1.0);
+        painter.line_segment([egui::pos2(x, inner.min.y), egui::pos2(x, inner.min.y + bars_h)], Stroke::new(2.0, Color32::WHITE));
+        painter.text(
+            egui::pos2(inner.center().x, inner.min.y + bars_h + (inner.height() - bars_h) * 0.5),
+            Align2::CENTER_CENTER,
+            "Preview mode - install ffmpeg to see the real picture",
+            FontId::proportional(11.0),
+            Color32::from_gray(0xd0),
+        );
+    } else {
+        let note = if pv.no_video { "No picture to show (audio only)" } else { "Loading preview..." };
+        painter.text(rect.center(), Align2::CENTER_CENTER, note, FontId::proportional(12.0), pal.muted);
+    }
+    painter.rect_stroke(rect, 3.0, Stroke::new(1.0, pal.border));
+}
+
+/// "Preview 00:12:34 / 01:30:00" under the picture.
+fn preview_caption(pv: &EncodePreview, elapsed_progress: f32) -> String {
+    if pv.texture.is_some() && pv.duration > 0.0 {
+        format!("Preview  {} / {}", fmt_time(pv.frame_secs), fmt_time(pv.duration))
+    } else {
+        format!("Preview  {}%", (elapsed_progress * 100.0) as u32)
+    }
+}
+
 fn probe_duration_secs(path: &str, ffprobe_exe: &str) -> f32 {
     if !ffprobe_exe.is_empty() {
         if let Ok(out) = Command::new(ffprobe_exe)
@@ -6353,6 +6602,7 @@ fn run_tool_pass(exe: &str, args: &[String], total_secs: f32, tx: &mpsc::Sender<
         Ok(c) => c,
         Err(_) => return false,
     };
+    let _running = RunningChild::register(child.id());
     let mut total = total_secs;
     let mut last_permille: i32 = -1;
     let keep_going = if let Some(stderr) = child.stderr.take() {
@@ -7626,6 +7876,167 @@ fn window_icon_pixels() -> Option<(Vec<u8>, u32, u32)> {
     Some((img.into_raw(), w, h))
 }
 
+/// Windows: make the program picture stick on the title bar, the taskbar
+/// button and Alt+Tab.
+///
+/// Why it used to go blank: the window library sets the large (taskbar /
+/// Alt+Tab) icon only if our window happens to be the active window when it
+/// tries, and its window class has no icon at all. If the window started
+/// without focus, or Windows re-read the class icon later, the large icon
+/// fell back to the blank default and the picture "disappeared".
+///
+/// The fix loads the icon that build.rs embeds in the .exe (resource 1,
+/// the same multi-size .ico Explorer shows) at the exact large and small
+/// sizes, sets both per-window icons AND the window-class icons (the
+/// fallback Windows uses whenever a per-window icon is reset), and puts
+/// them back if anything replaces them later.
+#[cfg(target_os = "windows")]
+mod win_icon {
+    use std::sync::OnceLock;
+
+    type Hwnd = isize;
+    type Hicon = isize;
+
+    const WM_SETICON: u32 = 0x0080;
+    const WM_GETICON: u32 = 0x007F;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const IMAGE_ICON: u32 = 1;
+    const LR_DEFAULTCOLOR: u32 = 0;
+    const SM_CXICON: i32 = 11;
+    const SM_CXSMICON: i32 = 49;
+    const GCLP_HICON: i32 = -14;
+    const GCLP_HICONSM: i32 = -34;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumThreadWindows(
+            thread: u32,
+            callback: unsafe extern "system" fn(Hwnd, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn LoadImageW(hinst: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn CreateIconFromResourceEx(
+            bits: *const u8,
+            size: u32,
+            is_icon: i32,
+            version: u32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn SetClassLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> usize;
+        #[cfg(target_pointer_width = "32")]
+        fn SetClassLongW(hwnd: Hwnd, index: i32, value: i32) -> u32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    unsafe fn set_class_icon(hwnd: Hwnd, index: i32, icon: Hicon) {
+        #[cfg(target_pointer_width = "64")]
+        SetClassLongPtrW(hwnd, index, icon);
+        #[cfg(target_pointer_width = "32")]
+        SetClassLongW(hwnd, index, icon as i32);
+    }
+
+    /// An icon of `size` pixels: the .exe's own icon resource when it was
+    /// embedded, otherwise made from the picture compiled into the program.
+    fn load(size: i32) -> Hicon {
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            // MAKEINTRESOURCE(1): build.rs writes `1 ICON "...ico"`.
+            let h = LoadImageW(module, 1usize as *const u16, IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
+            if h != 0 {
+                return h;
+            }
+        }
+        let Some((rgba, w, h)) = super::window_icon_pixels() else {
+            return 0;
+        };
+        let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
+            return 0;
+        };
+        let img = image::imageops::resize(&img, size as u32, size as u32, image::imageops::FilterType::Lanczos3);
+        let mut png = Vec::new();
+        if img
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png)
+            .is_err()
+        {
+            return 0;
+        }
+        unsafe {
+            CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, size, size, LR_DEFAULTCOLOR)
+        }
+    }
+
+    /// (large, small) icons, made once and kept for the program's life.
+    fn icons() -> (Hicon, Hicon) {
+        static ICONS: OnceLock<(Hicon, Hicon)> = OnceLock::new();
+        *ICONS.get_or_init(|| unsafe {
+            (load(GetSystemMetrics(SM_CXICON).max(32)), load(GetSystemMetrics(SM_CXSMICON).max(16)))
+        })
+    }
+
+    unsafe extern "system" fn collect(hwnd: Hwnd, lparam: isize) -> i32 {
+        if IsWindowVisible(hwnd) != 0 {
+            (*(lparam as *mut Vec<Hwnd>)).push(hwnd);
+        }
+        1
+    }
+
+    /// The program's visible windows (all on the UI thread).
+    fn windows() -> Vec<Hwnd> {
+        let mut found: Vec<Hwnd> = Vec::new();
+        unsafe {
+            EnumThreadWindows(GetCurrentThreadId(), collect, &mut found as *mut Vec<Hwnd> as isize);
+        }
+        found
+    }
+
+    /// Set (or restore) the icons on every visible window of the program.
+    pub fn ensure() {
+        let (big, small) = icons();
+        if big == 0 || small == 0 {
+            return;
+        }
+        for hwnd in windows() {
+            unsafe {
+                if SendMessageW(hwnd, WM_GETICON, ICON_BIG, 0) != big {
+                    set_class_icon(hwnd, GCLP_HICON, big);
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
+                }
+                if SendMessageW(hwnd, WM_GETICON, ICON_SMALL, 0) != small {
+                    set_class_icon(hwnd, GCLP_HICONSM, small);
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
+                }
+            }
+        }
+    }
+
+    /// Called every frame: checks on the first 20 frames, then every 10th.
+    pub fn tick() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static FRAMES: AtomicU32 = AtomicU32::new(0);
+        let n = FRAMES.fetch_add(1, Ordering::Relaxed);
+        if n < 20 || n % 10 == 0 {
+            ensure();
+        }
+    }
+
+    /// Test hook: the large and small icon handles (0 when they failed).
+    #[cfg(test)]
+    pub fn loaded() -> (isize, isize) {
+        icons()
+    }
+}
+
 /// The picture the person attached for the start-up splash (a round badge
 /// with a transparent background, so it sits nicely on the blue glow).
 const SPLASH_PNG: &[u8] = include_bytes!("../assets/picture-3.png");
@@ -8378,6 +8789,11 @@ fn main() -> eframe::Result<()> {
     native_options.follow_system_theme = true;
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("ChimeraCraft")
+        // Linux: the Wayland app id / X11 WM_CLASS must equal the desktop
+        // entry name (chimeracraft.desktop, StartupWMClass=chimeracraft),
+        // or the dock and taskbar can't match the window to its icon and
+        // show a generic one instead.
+        .with_app_id("chimeracraft")
         // Standard OS title bar (system colours and buttons), matching the
         // OS light/dark theme just like any other Windows window.
         .with_decorations(true)
@@ -8414,7 +8830,14 @@ fn main() -> eframe::Result<()> {
         }));
     }
 
-    let app = App::new(args.screenshot.clone(), args.test_browse, args.test_settings, args.test_presets, args.test_atmos, args.test_disc, args.test_splitter, args.test_demux, args.test_about, args.test_bd, args.test_ffmpeg_install);
+    let mut app = App::new(args.screenshot.clone(), args.test_browse, args.test_settings, args.test_presets, args.test_atmos, args.test_disc, args.test_splitter, args.test_demux, args.test_about, args.test_bd, args.test_ffmpeg_install);
+    if args.test_preview {
+        let source = std::env::var("MEDIA_ENCODER_PREVIEW_SOURCE")
+            .unwrap_or_else(|_| r"D:\Videos\Episode 1.mp4".to_string());
+        app.add_job(source, "H.264 (Legacy)".into(), "Match Source - High bitrate".into());
+        app.preview.window_open = std::env::var("MEDIA_ENCODER_PREVIEW_WINDOW").map(|v| v == "1").unwrap_or(false);
+        app.start_queue();
+    }
     eframe::run_native(
         "ChimeraCraft",
         native_options,
@@ -8441,6 +8864,11 @@ fn main() -> eframe::Result<()> {
 }
 
 impl eframe::App for App {
+    /// Closing the program also stops any conversion it is running.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        stop_running_ffmpeg();
+    }
+
     /// Solid window: every panel, menu bar, toolbar and dialog paints
     /// its own fully opaque fill (see UI_ALPHA); the clear colour only
     /// shows in the thin gaps between panels, kept near-black like the
@@ -8458,6 +8886,11 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Keep the program picture on the title bar, taskbar and Alt+Tab
+        // (see win_icon): checked on the first frames, then every 10th
+        // (the app repaints at least twice a second, so every ~5 s idle).
+        #[cfg(target_os = "windows")]
+        win_icon::tick();
         let pal = active_palette(ctx);
         // Whole screen in TARDIS blue, dialogs and popups included.
         ctx.set_visuals(tardis_visuals(&pal));
@@ -8490,6 +8923,7 @@ impl eframe::App for App {
             for img in &images {
                 if let Some(path) = &self.screenshot_path {
                     if save_color_image(img, path) {
+                        stop_running_ffmpeg();
                         std::process::exit(0);
                     }
                 }
@@ -9138,7 +9572,44 @@ impl eframe::App for App {
                         egui::pos2(encoding_rect.min.x + 6.0, encoding_rect.min.y + 21.0),
                         egui::pos2(encoding_rect.max.x - 6.0, encoding_rect.max.y - 6.0),
                     );
-                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
+                    self.update_preview(ctx);
+                    // While encoding, a live picture of the video sits on
+                    // the right of the panel (16:9 box, caption and a
+                    // button for the larger preview window underneath).
+                    let pv_w = if self.current.is_some() {
+                        (content.width() * 0.4)
+                            .min(440.0)
+                            .min((content.height() - 34.0).max(0.0) * 16.0 / 9.0)
+                    } else {
+                        0.0
+                    };
+                    let info_rect = if pv_w >= 120.0 {
+                        let pv_rect = Rect::from_min_size(
+                            egui::pos2(content.max.x - pv_w, content.min.y + 4.0),
+                            Vec2::new(pv_w, pv_w * 9.0 / 16.0),
+                        );
+                        draw_encode_preview(ui.painter(), pv_rect, &self.preview, self.progress, self.simulated, &pal);
+                        let caption_rect = Rect::from_min_size(
+                            egui::pos2(pv_rect.min.x, pv_rect.max.y + 4.0),
+                            Vec2::new(pv_w, 22.0),
+                        );
+                        let mut cap = ui.child_ui(caption_rect, egui::Layout::left_to_right(egui::Align::Center));
+                        cap.label(
+                            egui::RichText::new(preview_caption(&self.preview, self.progress))
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+                        cap.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if self.preview.window_open { "Hide larger preview" } else { "Larger preview" };
+                            if small_button(ui, label, "Show the encoding preview in its own, bigger window", &pal).clicked() {
+                                self.preview.window_open = !self.preview.window_open;
+                            }
+                        });
+                        Rect::from_min_max(content.min, egui::pos2(content.max.x - pv_w - 14.0, content.max.y))
+                    } else {
+                        content
+                    };
+                    let mut child = ui.child_ui(info_rect, egui::Layout::top_down(egui::Align::LEFT));
                     if let Some(idx) = self.current {
                         if let Some(job) = self.jobs.get(idx).cloned() {
                             child.label(egui::RichText::new(file_name(&job.source)).strong().color(pal.text));
@@ -9152,7 +9623,7 @@ impl eframe::App for App {
                             );
                             child.add_space(6.0);
                             // progress bar
-                            let bar_w = content.width().min(560.0);
+                            let bar_w = info_rect.width().min(560.0);
                             let (bar_rect, _) = child.allocate_exact_size(Vec2::new(bar_w, 16.0), Sense::hover());
                             let painter = child.painter().clone();
                             painter.rect_filled(bar_rect, 2.0, if pal.dark { translucent(darkened_blue(Color32::from_rgb(0x00, 0x1a, 0x34))) } else { translucent(Color32::from_rgb(0xff, 0xff, 0xff)) });
@@ -9259,6 +9730,45 @@ impl eframe::App for App {
                             FontId::proportional(11.0),
                             pal.muted,
                         );
+                    }
+                }
+
+                // ============ ENCODING PREVIEW (larger window) ============
+                if self.preview.window_open {
+                    let mut open = true;
+                    let encoding = self.current.is_some();
+                    let title_file = self
+                        .current
+                        .and_then(|i| self.jobs.get(i))
+                        .map(|j| file_name(&j.source))
+                        .unwrap_or_default();
+                    egui::Window::new("Encoding Preview")
+                        .open(&mut open)
+                        .resizable(true)
+                        .default_size([680.0, 420.0])
+                        .min_width(320.0)
+                        .show(ctx, |ui| {
+                            if encoding {
+                                ui.label(egui::RichText::new(title_file).strong().color(pal.text));
+                                let w = ui.available_width().max(200.0);
+                                let h = (ui.available_height() - 24.0).max(90.0).min(w * 9.0 / 16.0);
+                                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                                draw_encode_preview(ui.painter(), rect, &self.preview, self.progress, self.simulated, &pal);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}   -   encoded {}%",
+                                        preview_caption(&self.preview, self.progress),
+                                        (self.progress * 100.0) as u32
+                                    ))
+                                    .size(11.0)
+                                    .color(pal.muted),
+                                );
+                            } else {
+                                ui.label(egui::RichText::new("Not currently encoding.").color(pal.muted));
+                            }
+                        });
+                    if !open {
+                        self.preview.window_open = false;
                     }
                 }
 
@@ -12259,6 +12769,25 @@ fn container_combo(ui: &mut egui::Ui, output: &mut String, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The preview follows the encode position and never seeks past the end.
+    #[test]
+    fn preview_seeks_to_the_encode_position() {
+        assert_eq!(preview_seek_secs(0.0, 0.5), 0.0);
+        assert!((preview_seek_secs(120.0, 0.25) - 30.0).abs() < 1e-4);
+        assert!((preview_seek_secs(120.0, 1.0) - 119.5).abs() < 1e-4);
+        assert!((preview_seek_secs(120.0, 2.0) - 119.5).abs() < 1e-4);
+        let pv = EncodePreview::default();
+        assert_eq!(preview_caption(&pv, 0.42), "Preview  42%");
+    }
+
+    /// The program picture becomes real Windows icons at both sizes.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_icons_load() {
+        let (big, small) = win_icon::loaded();
+        assert!(big != 0 && small != 0, "icons failed: {big} {small}");
+    }
 
     fn job(format: &str, quality: &str, acodec: &str, ach: &str, abr: u32, asr: u32, vbr: u32) -> Job {
         Job {

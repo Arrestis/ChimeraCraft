@@ -3,6 +3,55 @@
 A desktop media encoder for converting audio and video: queue files, pick a
 preset, set the output, and press start.
 
+## What's new in 0.8.0
+
+- **Video preview while encoding**: the Encoding panel shows a live
+  picture of the video at the point the encode has reached (refreshed
+  every 1.5 s, with the position and length underneath). **Larger
+  preview** opens it in its own resizable Encoding Preview window. Without
+  ffmpeg (preview mode) a colour-bar test picture with a moving playhead
+  is shown instead; audio-only files say so.
+- **Closing the program stops its conversions**: an ffmpeg encode that
+  was still running no longer carries on unseen after ChimeraCraft closes.
+- **Sharper, sturdier icon file**: the Windows `.ico` now stores the small
+  sizes (16-128, including 20/40/96 for display scaling) as classic bitmaps
+  and only the 256 size as PNG, the layout Microsoft recommends. Some parts
+  of Windows showed a blank or garbled icon for the old all-PNG file.
+  Regenerate with `python packaging/make_icon.py`.
+
+- **Send to DiscCraft**: ChimeraCraft makes Blu-ray-compatible files but
+  does not burn discs. In the Blu-ray Authoring window's Output tab,
+  **Send to DiscCraft** writes a `<name>.disccraft.json` sheet (every
+  built file with its role) and opens DiscCraft with it, so DiscCraft can
+  author and burn the disc. ChimeraCraft finds DiscCraft automatically (next
+  to this program, in Program Files / Applications / PATH, or
+  `DISCCRAFT_PATH`), or you can type its location. Tick "Send to DiscCraft
+  automatically" to hand off after every successful build.
+- **Exact Dolby TrueHD timing**: the TrueHD + AC-3 lacer now reads every
+  access unit (not just major-sync blocks) and recognises the real
+  `0xF8726FBA` major sync. Each unit lasts exactly 1/1200 s (40/80/160
+  samples at 48/96/192 kHz; 40/44100 s in the 44.1 kHz family), i.e. 75
+  ticks of the 90 kHz Blu-ray clock. Each 1536-sample AC-3 frame (2880
+  ticks) is placed at the first TrueHD unit boundary at or after its start
+  time, using exact integer sample positions, so the two realign exactly
+  every 5 AC-3 frames (192 TrueHD units, 160 ms). The sync map CSV now lists
+  both PTS values and which frames align exactly.
+- **Preset groups start closed** in the Preset Browser.
+- **The icon keeps its picture**: on Windows the window library only set
+  the large (taskbar / Alt+Tab) icon if the window had focus at that
+  moment, and the window class had no icon to fall back on, so the picture
+  could turn into the blank default. ChimeraCraft now loads the icon built
+  into the `.exe` at the right sizes, sets the large, small and
+  window-class icons itself, and puts them back if anything resets them.
+  On Linux the window id now matches its menu entry (`chimeracraft`), so
+  docks and taskbars show the picture too.
+- **Linux builds use glibc, with native installers**: the Linux downloads
+  are now standard dynamically linked builds (`x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu`) packaged as `.tar.gz`, `.deb`, `.rpm` and a
+  new **AppImage** (linuxdeploy), so graphics and windowing libraries load
+  cleanly on Ubuntu, Fedora and similar. Windows builds officially target
+  Windows 10 and 11.
+
 ## What's new in 0.7.3
 
 - **Fully automatic releases**: pushing a version tag (for example
@@ -136,23 +185,25 @@ versions are built automatically for every platform — see
 | `…-windows-x64.msi` / `…-windows-x86.msi` / `…-windows-arm64.msi` | Windows installer packages (WiX) for the same three builds — install into Program Files with Start-menu and desktop shortcuts, or `msiexec /i <file> /qn` for a silent install |
 | `…-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1–M4) |
 | `…-macos-intel.tar.gz` | macOS on Intel Macs |
-| `…-linux-x64.tar.gz` / `…-linux-arm64.tar.gz` | Linux portable build (static musl binary, `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`) — unpack and run, on any mainstream distro (Ubuntu, Debian, Fedora, Arch, Mint, …) |
-| `…-linux-x64.deb` / `…-linux-arm64.deb` | Linux installer package for the Debian family (Debian, Ubuntu, Mint, Pop!_OS, Raspberry Pi OS) |
-| `…-linux-x64.rpm` / `…-linux-arm64.rpm` | Linux installer package for the Fedora family (Fedora, RHEL, Rocky, AlmaLinux) |
+| `…-linux-x64.deb` / `…-linux-arm64.deb` | Linux installer for the Debian family (Debian 12+, Ubuntu 22.04+, Mint, Pop!_OS, Raspberry Pi OS) — pulls in the X11/Wayland/OpenGL libraries it needs |
+| `…-linux-x64.rpm` / `…-linux-arm64.rpm` | Linux installer for the Fedora family (Fedora 36+, RHEL, Rocky, AlmaLinux, openSUSE) — as above |
+| `…-linux-x64.AppImage` / `…-linux-arm64.AppImage` | Linux, any glibc 2.35+ desktop distro — make it executable and double-click, nothing to install |
+| `…-linux-x64.tar.gz` / `…-linux-arm64.tar.gz` | Linux portable build (`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`, dynamically linked against glibc 2.35+) |
 
-Linux distros without a `.deb`/`.rpm` package (Arch, Manjaro, openSUSE, …)
-use the portable `.tar.gz` build. That binary is statically linked (musl),
-so it does not depend on the distro's libc — but winit/glutin still load
-the distro's X11/Wayland and OpenGL (EGL/GL) libraries at runtime, so a
-normal desktop session is required. Builds are made for Windows 10/11,
-recent macOS and current Linux distros; very old systems (Windows 7/8,
-pre-Catalina macOS) are not guaranteed — the 32-bit Windows build is the
-best bet for older 32-bit PCs. The Windows 7 limit comes from the
-toolchain and libraries, not from this app's own code (which uses no
-Windows-only APIs): the current stable Rust `windows-msvc` standard
-library and the eframe 0.27 / winit 0.29 / glutin stack (via
-`windows-sys`) are built against a modern Windows SDK, so Windows 10 is
-the practical minimum and Windows 7/8 are not tested. The PDF manual
+**Windows** builds need Windows 10 or 11: current stable Rust's
+`*-pc-windows-msvc` targets and the eframe 0.27 / winit 0.29 / glutin /
+`windows-sys` stack require Windows 10+. The app's own Windows calls
+(`GetLogicalDrives`, the registry theme lookup and the window-icon calls)
+are ordinary Win32 APIs; the graphics-card name comes from PowerShell
+`Get-CimInstance`.
+
+**Linux** builds are standard dynamically linked glibc programs built on
+Ubuntu 22.04, so they run on any distro with glibc 2.35 or newer. winit
+and glutin load X11 / Wayland / xkbcommon and the OpenGL (EGL/GL) driver
+from the system at runtime; the `.deb`/`.rpm` installers declare them as
+dependencies and the AppImage deliberately leaves them (and the graphics
+driver) to the host, so it starts cleanly on Ubuntu, Fedora and similar.
+The interface uses OpenGL only, with no GTK or WebKit. The PDF manual
 (`docs/ChimeraCraft-Manual.pdf`, included in every download) has a
 "Which download should I pick?" table.
 
@@ -188,14 +239,20 @@ sudo apt install libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
 
 Pushing a tag such as `v1.0.0` (or running the "Release ChimeraCraft"
 workflow manually) builds every platform version, packages the `.zip` /
-`.tar.gz` downloads (plus `.msi` / `.deb` / `.rpm` installers), writes
-`SHA256SUMS.txt`, and publishes them all as a GitHub release — all inside
-the workflow run, with no manual release script. For a local Linux musl
-build: `cargo build --release --target x86_64-unknown-linux-musl` (the
-current Rust x86_64 musl target links itself; for
-`aarch64-unknown-linux-musl` set
-`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc` with
-`musl-tools` installed, as the workflow does).
+`.tar.gz` downloads (plus `.msi` / `.deb` / `.rpm` / `.AppImage`
+installers), writes `SHA256SUMS.txt` covering every file, and publishes
+them all as a GitHub release — all inside the workflow run, with no
+manual release script. Re-running the workflow or re-pushing a tag is
+safe: the release is created if missing or updated if present, every file
+is force-uploaded with `gh release upload --clobber` (same-named assets
+are overwritten), files left by an earlier build of that tag are removed,
+and a last step uploads once more and checks every release file against
+`SHA256SUMS.txt`. Runs for the same tag queue instead of racing, and
+re-run build jobs overwrite their earlier artifacts. For a local Linux build, install the GUI headers
+(Debian/Ubuntu: `sudo apt install build-essential pkg-config libx11-dev
+libx11-xcb-dev libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev
+libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev`) and
+run `cargo build --release --target x86_64-unknown-linux-gnu`.
 
 ## License
 

@@ -10,11 +10,13 @@
 //! - `x264` / `ffmpeg`: runtime-loaded codec libraries (no build-time deps)
 //! - `manifest`: serde manifest and tsMuxeR `.meta`
 //! - `pipeline`: end-to-end authoring run
+//! - `disccraft`: hand-off to DiscCraft, which burns the disc
 //! - `ui`: the in-app Blu-ray Authoring window
 
 pub mod audio;
 pub mod chapters;
 pub mod config;
+pub mod disccraft;
 pub mod ffmpeg;
 pub mod lacing;
 pub mod manifest;

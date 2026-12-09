@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "chimeracraft"
-version = "0.7.3"
+version = "0.8.0"
 dependencies = [
  "ab_glyph",
  "clap",

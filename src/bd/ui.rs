@@ -30,6 +30,7 @@ pub struct BdDialogState {
     ffmpeg: FfmpegCapabilities,
     system_font: Option<PathBuf>,
     show_engines: bool,
+    disccraft_status: String,
 }
 
 impl Default for BdDialogState {
@@ -47,6 +48,7 @@ impl Default for BdDialogState {
             ffmpeg: FfmpegCapabilities::default(),
             system_font: None,
             show_engines: false,
+            disccraft_status: String::new(),
         }
     }
 }
@@ -497,12 +499,22 @@ fn subtitles_tab(ui: &mut egui::Ui, p: &mut BdProject, sources: &mut BdSources) 
     });
 }
 
+/// What the DiscCraft section asked for this frame.
+#[derive(Default)]
+struct DiscCraftActions {
+    find: bool,
+    send: bool,
+    open_folder: bool,
+}
+
 fn output_tab(
     ui: &mut egui::Ui,
     p: &mut BdProject,
     sources: &BdSources,
     report: &Option<BdReport>,
     build_now: &mut bool,
+    dc: &mut DiscCraftActions,
+    dc_status: &str,
 ) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.heading("Output");
@@ -583,6 +595,49 @@ fn output_tab(
                     });
             }
         }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.heading("Burn with DiscCraft");
+        ui.label(
+            RichText::new(
+                "ChimeraCraft makes Blu-ray-compatible files but does not burn discs. \
+                 Send the finished build to DiscCraft to author and burn it.",
+            )
+            .small(),
+        );
+        path_row(
+            ui,
+            "DiscCraft program",
+            &mut p.output.disccraft_path,
+            "Leave empty to find DiscCraft automatically",
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Find DiscCraft").clicked() {
+                dc.find = true;
+            }
+            let built = report.as_ref().map(|r| r.ok && !r.files.is_empty()).unwrap_or(false);
+            if ui
+                .add_enabled(built, egui::Button::new(RichText::new("Send to DiscCraft").strong()))
+                .on_disabled_hover_text("Build the authoring files first.")
+                .on_hover_text("Writes a .disccraft.json sheet listing every file and opens DiscCraft with it.")
+                .clicked()
+            {
+                dc.send = true;
+            }
+            if ui
+                .add_enabled(!p.output.output_dir.trim().is_empty(), egui::Button::new("Open output folder"))
+                .clicked()
+            {
+                dc.open_folder = true;
+            }
+        });
+        ui.checkbox(
+            &mut p.output.send_to_disccraft_after_build,
+            "Send to DiscCraft automatically after a successful build",
+        );
+        if !dc_status.is_empty() {
+            ui.label(RichText::new(dc_status).small());
+        }
     });
 }
 
@@ -600,6 +655,7 @@ pub fn show(
     let mut open = state.open;
     let mut build_now = false;
     let mut build_ran = false;
+    let mut dc = DiscCraftActions::default();
     egui::Window::new("Blu-ray Authoring")
         .open(&mut open)
         .resizable(true)
@@ -668,6 +724,8 @@ pub fn show(
                     &state.sources,
                     &state.report,
                     &mut build_now,
+                    &mut dc,
+                    &state.disccraft_status,
                 ),
                 _ => {}
             }
@@ -724,8 +782,62 @@ pub fn show(
     if build_now {
         let report = pipeline::run(&mut state.project, &state.sources);
         state.status = report.message();
+        let send = report.ok && state.project.output.send_to_disccraft_after_build;
         state.report = Some(report);
         build_ran = true;
+        dc.send |= send;
+    }
+    if dc.find {
+        state.disccraft_status = match crate::bd::disccraft::find_disccraft() {
+            Some(p) => {
+                state.project.output.disccraft_path = p.to_string_lossy().to_string();
+                format!("Found DiscCraft: {}", p.display())
+            }
+            None => "DiscCraft was not found. Type or paste where DiscCraft is installed.".into(),
+        };
+    }
+    if dc.open_folder {
+        if let Err(e) = crate::bd::disccraft::open_folder(&state.project.output.output_dir) {
+            state.disccraft_status = format!("Could not open the folder: {}", e);
+        }
+    }
+    if dc.send {
+        state.disccraft_status = send_to_disccraft(state);
     }
     build_ran
+}
+
+fn send_to_disccraft(state: &mut BdDialogState) -> String {
+    use crate::bd::disccraft;
+    let Some(report) = state.report.as_ref() else {
+        return "Build the authoring files first.".into();
+    };
+    let handoff = match disccraft::write_handoff(&state.project, report) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let typed = state.project.output.disccraft_path.trim().to_string();
+    let exe = if !typed.is_empty() {
+        Some(PathBuf::from(typed))
+    } else {
+        disccraft::find_disccraft()
+    };
+    match exe {
+        Some(exe) if exe.exists() => match disccraft::launch(&exe, &handoff) {
+            Ok(()) => {
+                state.project.output.disccraft_path = exe.to_string_lossy().to_string();
+                format!("Opened DiscCraft with {}", handoff.display())
+            }
+            Err(e) => e,
+        },
+        Some(exe) => format!(
+            "Wrote {} but DiscCraft is not at {}. Fix the path or open the sheet from DiscCraft.",
+            handoff.display(),
+            exe.display()
+        ),
+        None => format!(
+            "Wrote {}. DiscCraft was not found - open that sheet from DiscCraft, or set its location above.",
+            handoff.display()
+        ),
+    }
 }
