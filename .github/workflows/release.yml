@@ -176,14 +176,22 @@ jobs:
             libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxkbcommon-dev libwayland-dev \
             libgl1-mesa-dev libegl1-mesa-dev
-          # The Linux targets are static musl builds, linked with musl-gcc.
+          # The Linux targets are static musl builds.
           # (winit's X11 backend is pure-Rust x11rb and its Wayland backend
           # dlopens libwayland-client, and glutin dlopens EGL/GL, so no
           # glibc libraries are linked into the binary; the dev packages
-          # above are only needed to build the .deb/.rpm metadata.)
+          # above are only needed for the .deb/.rpm metadata.)
+          # Linking: on x86_64 the current Rust musl target is
+          # self-contained, so rustc's default linker (cc driving the
+          # bundled musl objects) is used - forcing musl-gcc there made
+          # the test binary segfault at startup in CI (run 48233824203),
+          # while the ARM64 musl build linked with musl-gcc passed.
+          # So only the aarch64 target gets musl-gcc as its linker.
           upper=$(printf '%s' '${{ matrix.target }}' | tr 'abcdefghijklmnopqrstuvwxyz-' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ_')
-          echo "CARGO_TARGET_${upper}_LINKER=musl-gcc" >> "$GITHUB_ENV"
           echo "CC_${upper}=musl-gcc" >> "$GITHUB_ENV"
+          if [ '${{ matrix.target }}' = 'aarch64-unknown-linux-musl' ]; then
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          fi
 
       - name: Install Rust for ${{ matrix.target }}
         uses: dtolnay/rust-toolchain@stable

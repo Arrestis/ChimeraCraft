@@ -191,8 +191,11 @@ workflow manually) builds every platform version, packages the `.zip` /
 `.tar.gz` downloads (plus `.msi` / `.deb` / `.rpm` installers), writes
 `SHA256SUMS.txt`, and publishes them all as a GitHub release — all inside
 the workflow run, with no manual release script. For a local Linux musl
-build, install `musl-tools` and use
-`CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo build --release --target x86_64-unknown-linux-musl`.
+build: `cargo build --release --target x86_64-unknown-linux-musl` (the
+current Rust x86_64 musl target links itself; for
+`aarch64-unknown-linux-musl` set
+`CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc` with
+`musl-tools` installed, as the workflow does).
 
 ## License
 
