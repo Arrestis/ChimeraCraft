@@ -3,6 +3,47 @@
 A desktop media encoder for converting audio and video: queue files, pick a
 preset, set the output, and press start.
 
+## What's new in 0.10.0
+
+- **Arrange the window your way**: drag any panel by its tab (or the bar
+  beside it) onto any side of another panel to split it, onto its middle or
+  tab bar to group them as tabs, or to the window's outer edge for a full
+  column or row. The outline shows where it will land; Esc cancels. Drag
+  the dividers to resize, double-click a tab to collapse a stacked panel,
+  and use the three lines (or right-click a tab) to move, group, collapse or
+  close. Closed panels come back, where they were, from the **Window** menu.
+  The arrangement is remembered; **Window > Reset Layout** restores the
+  standard one. Path Mapping no longer needs Watch Folders open.
+- **Headers and toolbars can't be covered or cut off**: every panel has a
+  minimum size that dividers stop at, and everything a panel draws is kept
+  inside its own frame. Tools that don't fit move, least important first,
+  into a `»` menu; table text is shortened with `…`. If a window is too small
+  for every panel, the workspace scrolls.
+- **Choices are kept per person** (`%APPDATA%\ChimeraCraft`,
+  `~/Library/Application Support/ChimeraCraft` or `~/.config/chimeracraft`),
+  so language, size and layout are remembered when installed in Program Files.
+- **Windows**: no longer needs the Visual C++ Redistributable.
+- **macOS**: a real `ChimeraCraft.app`, plus one universal `.dmg` for Intel
+  and Apple silicon; ffmpeg from Homebrew is found.
+- **Smooth interface**: Export Settings inspected the video file with
+  ffprobe on every frame (about 8 frames a second); it is now read once
+  in the background. While encoding the window redrew about 11 times a
+  second; it now keeps up with the screen, the progress bar glides, and the
+  preview plays as moving video (24 frames a second) instead of one still
+  every 1.5 s. Start-up and the Muxer no longer wait for other programs,
+  and the Elapsed / Remaining clocks use real time. `--bench <seconds>`
+  measures it.
+- **The icon stays put**: ChimeraCraft was built as a console program, so
+  Windows opened a terminal (with its own taskbar icon) beside it; it is now
+  a normal window program. The installer's shortcuts used an icon copy that
+  Windows deletes on every update; they now use the icon inside
+  `ChimeraCraft.exe`, the list of installed apps shows it too, and Windows
+  is asked to refresh its icons after an install or update. Linux packages
+  install every icon size (16-512) and refresh the desktop's icon cache. A
+  release build now stops if the icon can't be embedded.
+- **Closing really stops an encode**: closing during a graphics-card encode
+  could start a second, unseen encode on the processor.
+
 ## What's new in 0.9.0
 
 - **New Muxer window, laid out like the tsMuxeR GUI** (Muxer button in
@@ -212,8 +253,8 @@ versions are built automatically for every platform — see
 | `…-windows-x86.zip` | Windows, 32-bit (also runs on 64-bit Windows) |
 | `…-windows-arm64.zip` | Windows 11 on ARM (Snapdragon/Copilot+ PCs) |
 | `…-windows-x64.msi` / `…-windows-x86.msi` / `…-windows-arm64.msi` | Windows installer packages (WiX) for the same three builds — install into Program Files with Start-menu and desktop shortcuts, or `msiexec /i <file> /qn` for a silent install |
-| `…-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1–M4) |
-| `…-macos-intel.tar.gz` | macOS on Intel Macs |
+| `…-macos-universal.dmg` | Any Mac, Intel or Apple silicon (macOS 11+) — open it and drag ChimeraCraft into Applications |
+| `…-macos-apple-silicon.app.tar.gz` / `…-macos-intel.app.tar.gz` | The same app for one kind of Mac only |
 | `…-linux-x64.deb` / `…-linux-arm64.deb` | Linux installer for the Debian family (Debian 12+, Ubuntu 22.04+, Mint, Pop!_OS, Raspberry Pi OS) — pulls in the X11/Wayland/OpenGL libraries it needs |
 | `…-linux-x64.rpm` / `…-linux-arm64.rpm` | Linux installer for the Fedora family (Fedora 36+, RHEL, Rocky, AlmaLinux, openSUSE) — as above |
 | `…-linux-x64.AppImage` / `…-linux-arm64.AppImage` | Linux, any glibc 2.35+ desktop distro — make it executable and double-click, nothing to install |
@@ -238,8 +279,9 @@ The interface uses OpenGL only, with no GTK or WebKit. The PDF manual
 
 Unzip/extract the download for your system and run `ChimeraCraft`
 (Windows: `ChimeraCraft.exe`); the `.deb`/`.rpm` packages install it into
-your applications menu instead. On macOS the app is not notarised: right-click
-it and choose **Open** the first time.
+your applications menu instead. On macOS the app is not notarised, so the
+first time choose **Open Anyway** in System Settings > Privacy & Security
+(before macOS 15: right-click it and choose **Open**).
 
 ## Building from source
 

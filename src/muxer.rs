@@ -7,7 +7,7 @@
 //! need tsMuxeR itself, or are handed to DiscCraft.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::mpsc;
 
 /// The Output choices along the bottom of the window.
@@ -524,7 +524,7 @@ pub fn run_tsmuxer(exe: PathBuf, meta: String, output: String, tx: mpsc::Sender<
     if let Some(parent) = Path::new(&output).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let child = Command::new(&exe)
+    let child = crate::tool_command(&exe)
         .arg(&meta_path)
         .arg(&output)
         .stdin(Stdio::null())
@@ -538,7 +538,7 @@ pub fn run_tsmuxer(exe: PathBuf, meta: String, output: String, tx: mpsc::Sender<
             return;
         }
     };
-    let _running = crate::RunningChild::register(child.id());
+    let _running = crate::RunningChild::register(&mut child);
     let mut log = String::new();
     if let Some(mut out) = child.stdout.take() {
         let mut buf = [0u8; 4096];

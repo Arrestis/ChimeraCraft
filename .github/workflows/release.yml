@@ -18,8 +18,10 @@ name: Release ChimeraCraft
 #     x86_64-pc-windows-msvc    (64-bit, windows-latest)
 #     i686-pc-windows-msvc      (32-bit, windows-latest, cross-compiled)
 #     aarch64-pc-windows-msvc   (ARM64, windows-11-arm)
-#   macOS (tar.gz, built on macos-latest - the Intel target cross-compiles):
+#   macOS 11 or later (ChimeraCraft.app in a .app.tar.gz, built on
+#   macos-latest - the Intel target cross-compiles):
 #     x86_64-apple-darwin, aarch64-apple-darwin
+#   ...plus one universal .dmg holding both (the `macos-universal` job).
 #   Linux (glibc desktop distros; dynamically linked):
 #     x86_64-unknown-linux-gnu    (ubuntu-22.04, native, glibc 2.35 baseline)
 #     aarch64-unknown-linux-gnu   (ubuntu-22.04-arm, native, glibc 2.35)
@@ -52,7 +54,7 @@ on:
       tag:
         description: "Release tag to create, e.g. v0.1.0"
         required: true
-        default: "v0.9.0"
+        default: "v0.10.0"
 
 permissions:
   contents: write
@@ -111,7 +113,11 @@ jobs:
           for ext in ('zip', 'msi', 'tar.gz', 'deb', 'rpm', 'AppImage'):
               assert f'dist/*.{ext}' in uploads, ext
           publish = doc['jobs']['publish']
-          assert publish['needs'] == 'build', publish
+          assert publish['needs'] == ['build', 'macos-universal'], publish
+          mac = ' '.join(str(s.get('run', '')) for s in doc['jobs']['macos-universal']['steps'])
+          for piece in ('lipo -create', 'make_app.sh', 'hdiutil create'):
+              assert piece in mac, piece
+          assert 'workflow_dispatch' in on, on
           assert publish['permissions']['contents'] == 'write', publish
           text = ' '.join(str(s.get('run', '')) for s in publish['steps'])
           for piece in ('gh release create', 'gh release edit', 'gh release upload',
@@ -257,8 +263,14 @@ jobs:
         shell: bash
         run: |
           mkdir -p "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" \
-             "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/${{ matrix.out_name }}"
+          if [ '${{ runner.os }}' = 'macOS' ]; then
+            bash packaging/macos/make_app.sh \
+              "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "${VERSION#v}" \
+              "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/ChimeraCraft.app"
+          else
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" \
+               "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/${{ matrix.out_name }}"
+          fi
           cp README.md "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/README.txt"
           cp LICENSE "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}/LICENSE.txt"
           cp "docs/ChimeraCraft-Manual.pdf" \
@@ -267,7 +279,10 @@ jobs:
       - name: Pack the macOS/Linux download (tar.gz)
         if: matrix.package == 'tar.gz'
         shell: bash
-        run: tar -czf "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.tar.gz" -C dist "ChimeraCraft-${VERSION}-${{ matrix.label }}"
+        run: |
+          EXT=tar.gz
+          if [ '${{ runner.os }}' = 'macOS' ]; then EXT=app.tar.gz; fi
+          tar -czf "dist/ChimeraCraft-${VERSION}-${{ matrix.label }}.${EXT}" -C dist "ChimeraCraft-${VERSION}-${{ matrix.label }}"
 
       - name: Pack the Windows download (zip)
         if: matrix.package == 'zip'
@@ -304,7 +319,6 @@ jobs:
           mkdir -p dist/pkgroot/usr/bin \
             dist/pkgroot/usr/share/doc/chimeracraft \
             dist/pkgroot/usr/share/applications \
-            dist/pkgroot/usr/share/icons/hicolor/512x512/apps \
             dist/rpmsrc
           cp "$BIN" dist/pkgroot/usr/bin/chimeracraft
           chmod 0755 dist/pkgroot/usr/bin/chimeracraft
@@ -313,12 +327,18 @@ jobs:
           cp LICENSE dist/pkgroot/usr/share/doc/chimeracraft/copyright
           cp LICENSE dist/rpmsrc/LICENSE
           cp packaging/linux/chimeracraft.desktop dist/pkgroot/usr/share/applications/
-          cp packaging/linux/chimeracraft.png dist/pkgroot/usr/share/icons/hicolor/512x512/apps/
+          # Every icon size, plus the script that refreshes the desktop's
+          # icon cache after installing, updating or removing.
+          mkdir -p dist/pkgroot/usr/share/icons dist/pkgroot/DEBIAN
+          cp -r packaging/linux/hicolor dist/pkgroot/usr/share/icons/
+          cp packaging/linux/refresh-icons.sh dist/pkgroot/DEBIAN/postinst
+          cp packaging/linux/refresh-icons.sh dist/pkgroot/DEBIAN/postrm
+          chmod 0755 dist/pkgroot/DEBIAN/postinst dist/pkgroot/DEBIAN/postrm
           cp "$BIN" dist/rpmsrc/chimeracraft
           cp docs/ChimeraCraft-Manual.pdf dist/rpmsrc/
           cp README.md dist/rpmsrc/
           cp packaging/linux/chimeracraft.desktop dist/rpmsrc/
-          cp packaging/linux/chimeracraft.png dist/rpmsrc/
+          cp -r packaging/linux/hicolor dist/rpmsrc/
           # Debian family (.deb): Debian, Ubuntu, Mint, Pop!_OS, Pi OS.
           mkdir -p dist/pkgroot/DEBIAN
           cat > dist/pkgroot/DEBIAN/control <<EOF
@@ -361,7 +381,7 @@ jobs:
           mkdir -p %{buildroot}/usr/bin \
             %{buildroot}/usr/share/doc/chimeracraft \
             %{buildroot}/usr/share/applications \
-            %{buildroot}/usr/share/icons/hicolor/512x512/apps
+            %{buildroot}/usr/share/icons/hicolor
           cp %{srcdir}/chimeracraft %{buildroot}/usr/bin/chimeracraft
           chmod 0755 %{buildroot}/usr/bin/chimeracraft
           cp %{srcdir}/ChimeraCraft-Manual.pdf %{buildroot}/usr/share/doc/chimeracraft/
@@ -369,7 +389,16 @@ jobs:
           mkdir -p %{buildroot}/usr/share/licenses/chimeracraft
           cp %{srcdir}/LICENSE %{buildroot}/usr/share/licenses/chimeracraft/LICENSE
           cp %{srcdir}/chimeracraft.desktop %{buildroot}/usr/share/applications/
-          cp %{srcdir}/chimeracraft.png %{buildroot}/usr/share/icons/hicolor/512x512/apps/
+          cp -r %{srcdir}/hicolor/* %{buildroot}/usr/share/icons/hicolor/
+
+          # Refresh the desktop's icon cache and menus (best effort).
+          %post
+          gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+          update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
+
+          %postun
+          gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+          update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || :
 
           %files
           /usr/bin/chimeracraft
@@ -377,7 +406,7 @@ jobs:
           /usr/share/doc/chimeracraft/README.md
           /usr/share/licenses/chimeracraft/LICENSE
           /usr/share/applications/chimeracraft.desktop
-          /usr/share/icons/hicolor/512x512/apps/chimeracraft.png
+          /usr/share/icons/hicolor/*/apps/chimeracraft.png
 
           %changelog
           * Tue Dec 08 2026 ChimeraCraft <chimeracraft@localhost> - 0.5.0-1
@@ -454,9 +483,67 @@ jobs:
           # same name instead of failing on the duplicate.
           overwrite: true
 
+  # One Mac download for every Mac: both programs joined into a universal
+  # ChimeraCraft.app, in a disk image to drag into Applications.
+  macos-universal:
+    name: Build (macos-universal)
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Work out the release version
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "VERSION=${{ github.ref_name }}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=${{ inputs.tag }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Get both Mac builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ChimeraCraft-macos-*
+          merge-multiple: true
+          path: parts
+
+      - name: Join them and make the disk image
+        run: |
+          set -euo pipefail
+          for part in macos-intel macos-apple-silicon; do
+            tar -xzf "parts/ChimeraCraft-${VERSION}-${part}.app.tar.gz" -C parts
+          done
+          lipo -create -output ChimeraCraft-universal \
+            "parts/ChimeraCraft-${VERSION}-macos-intel/ChimeraCraft.app/Contents/MacOS/ChimeraCraft" \
+            "parts/ChimeraCraft-${VERSION}-macos-apple-silicon/ChimeraCraft.app/Contents/MacOS/ChimeraCraft"
+          lipo ChimeraCraft-universal -verify_arch x86_64 arm64
+          mkdir -p stage dist
+          bash packaging/macos/make_app.sh ChimeraCraft-universal "${VERSION#v}" stage/ChimeraCraft.app
+          ln -s /Applications stage/Applications
+          cp LICENSE stage/LICENSE.txt
+          cp docs/ChimeraCraft-Manual.pdf stage/
+          DMG="dist/ChimeraCraft-${VERSION}-macos-universal.dmg"
+          # hdiutil is sometimes "busy" on the build machines: try again.
+          for attempt in 1 2 3 4; do
+            if hdiutil create -volname ChimeraCraft -srcfolder stage -ov -format UDZO "$DMG"; then break; fi
+            if [ "$attempt" = 4 ]; then echo "::error::could not make the disk image"; exit 1; fi
+            sleep 10
+          done
+          hdiutil verify "$DMG"
+
+      - name: Save the download
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChimeraCraft-macos-universal
+          path: dist/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
   publish:
     name: Publish the GitHub release
-    needs: build
+    needs: [build, macos-universal]
     runs-on: ubuntu-latest
     # Creating the release and uploading its assets needs write access to
     # the repository contents; the token used below is secrets.GITHUB_TOKEN.
@@ -488,15 +575,12 @@ jobs:
           ## ChimeraCraft downloads
 
           **New in this version:**
-          - New Muxer window laid out like the tsMuxeR GUI, in ChimeraCraft's blue: Input, General, Blu-ray, Split & cut, Subtitles, About and BDMV folder -> ISO tabs, Output choices (TS / M2TS / MKV, Blu-ray ISO or folder, AVCHD folder, Demux), a live meta file, and Start muxing / Add to queue / Queue / Scan / Save and Open meta file. It runs tsMuxeR when installed, otherwise ffmpeg (stream copy).
-          - No button or table crosses a panel frame any more: everything sits inside its panel's border.
-          - Video preview while encoding: the Encoding panel shows a live picture of the video at the point the encode has reached, and "Larger preview" opens it in its own window.
-          - Closing ChimeraCraft now also stops any conversion it was running.
-          - The program icon no longer loses its picture: the Windows title bar, taskbar and Alt+Tab icons are set from the icon inside the .exe and restored if anything resets them, the icon file uses the Windows-recommended layout (bitmap small sizes, PNG only at 256), and on Linux the window now matches its menu entry so the dock shows the picture too.
-          - Linux downloads are now standard glibc builds (x86_64-unknown-linux-gnu / aarch64-unknown-linux-gnu), with .deb, .rpm and a new AppImage, so graphics and windowing libraries load cleanly on Ubuntu, Fedora and similar distros.
-          - Blu-ray builds can be handed straight to DiscCraft for burning (Send to DiscCraft writes a .disccraft.json sheet and opens DiscCraft).
-          - The Dolby TrueHD lacer walks every access unit with exact timing (1/1200 s per unit, 75 ticks of the 90 kHz clock, realigning with the AC-3 core every 192 units).
-          - Preset groups start closed.
+          - Arrange the window your way: drag any panel by its tab to any side, split, column, row or tab group; resize, collapse, close and reopen it. The arrangement is remembered, and Window > Reset Layout puts it back.
+          - Headers and toolbars are never covered or cut off: panels stop at a minimum size, and tools that don't fit move into a "»" menu, at every window size and zoom level.
+          - Smooth interface: Export Settings and the Encoding panel keep up with the screen, and the encoding preview plays as moving video.
+          - The program icon survives updates: no terminal window beside the program, shortcuts use the icon inside ChimeraCraft.exe, and Windows and Linux refresh their icons after installing.
+          - Windows: starts on a fresh Windows 10 or 11 without the Visual C++ Redistributable. macOS: a proper ChimeraCraft.app, and one universal disk image for every Mac.
+          - Closing ChimeraCraft during a graphics-card encode really stops it, and your language, size and layout are remembered when it is installed in Program Files.
 
           Pick the file for your computer:
 
@@ -508,8 +592,9 @@ jobs:
           | `ChimeraCraft-<version>-windows-x64.msi` | Windows 64-bit installer - installs into Program Files with Start-menu and desktop shortcuts (or run `msiexec /i <file> /qn` to install silently) |
           | `ChimeraCraft-<version>-windows-x86.msi` | Windows 32-bit installer, as above |
           | `ChimeraCraft-<version>-windows-arm64.msi` | Windows ARM installer, as above |
-          | `ChimeraCraft-<version>-macos-apple-silicon.tar.gz` | macOS on Apple silicon (M1-M4) |
-          | `ChimeraCraft-<version>-macos-intel.tar.gz` | macOS on Intel Macs |
+          | `ChimeraCraft-<version>-macos-universal.dmg` | Any Mac, Intel or Apple silicon (macOS 11+): open it and drag ChimeraCraft into Applications |
+          | `ChimeraCraft-<version>-macos-apple-silicon.app.tar.gz` | macOS on Apple silicon (M1 and later) only |
+          | `ChimeraCraft-<version>-macos-intel.app.tar.gz` | macOS on Intel Macs only |
           | `ChimeraCraft-<version>-linux-x64.deb` / `-linux-arm64.deb` | Linux installer for the Debian family (Debian 12+, Ubuntu 22.04+, Mint, Pop!_OS, Raspberry Pi OS) - pulls in the X11/Wayland/OpenGL libraries it needs |
           | `ChimeraCraft-<version>-linux-x64.rpm` / `-linux-arm64.rpm` | Linux installer for the Fedora family (Fedora 36+, RHEL, Rocky, AlmaLinux, openSUSE) - as above |
           | `ChimeraCraft-<version>-linux-x64.AppImage` / `-linux-arm64.AppImage` | Linux, any glibc 2.35+ desktop distro: make it executable and double-click, nothing to install |
@@ -528,8 +613,10 @@ jobs:
           - macOS: `brew install ffmpeg`
           - Linux: `sudo apt install ffmpeg` (Debian/Ubuntu), `sudo dnf install ffmpeg` (Fedora/RHEL), `sudo pacman -S ffmpeg` (Arch/Manjaro) or `sudo zypper install ffmpeg` (openSUSE)
 
-          macOS: the app is not notarised, so right-click it (or first run) and
-          choose **Open** to allow it. `SHA256SUMS.txt` lists checksums for every file.
+          macOS: the app is not notarised by Apple, so the first time, try to open
+          it, then choose **Open Anyway** in System Settings > Privacy & Security
+          (before macOS 15: right-click it and choose **Open**).
+          `SHA256SUMS.txt` lists checksums for every file.
           EOF
 
       # Create-or-update + force upload. Safe to run any number of times

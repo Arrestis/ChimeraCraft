@@ -1,3 +1,8 @@
+// A normal window program on Windows. Without this it was a console program:
+// a terminal window (with its own taskbar icon) opened next to it, which is
+// one reason the program picture seemed to get lost.
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
+
 use clap::Parser;
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, Vec2};
@@ -15,7 +20,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // existing queue/preset workflow.
 mod bd;
 mod i18n;
+mod bench;
+mod dock;
+mod panels;
 mod muxer;
+mod preview;
 
 /// Milliseconds since 1970, for unique temporary file names.
 fn unix_millis() -> u128 {
@@ -78,6 +87,11 @@ struct Args {
     /// MEDIA_ENCODER_PREVIEW_WINDOW=1 also opens the larger preview window.
     #[arg(long, hide = true)]
     test_preview: bool,
+
+    /// Speed test: draw for this many seconds in a visible window that
+    /// doesn't take focus, print how smooth it was, and exit.
+    #[arg(long, hide = true)]
+    bench: Option<f32>,
 }
 
 // ---------- colours ----------
@@ -1733,6 +1747,8 @@ struct App {
     /// Live picture of the video while it encodes (Encoding panel and
     /// the larger Encoding Preview window).
     preview: EncodePreview,
+    /// Hidden speed test (--bench), None in normal use.
+    bench: Option<bench::Bench>,
     pending_finish: Option<bool>,
     ffmpeg_available: bool,
     /// Full path (or PATH name) of the ffmpeg/ffprobe found at startup,
@@ -1762,24 +1778,8 @@ struct App {
     path_scope_input: String,
     path_error: String,
 
-    show_queue: bool,
-    show_encoding: bool,
-    show_presets: bool,
-    show_watch: bool,
-    show_path_mapping: bool,
-    focused_panel: u8, // 0 queue, 1 encoding, 2 presets, 3 watch, 4 path mapping
-    /// Draggable splitter positions, as fractions (the person asked
-    /// for the interface windows to be resizable): the left column's
-    /// share of the width, the Queue's share of the left column's
-    /// height, the Preset Browser's share of the right column's
-    /// height (with and without Path Mapping below it), and Watch
-    /// Folders' share of the bottom-right stack. The defaults are the
-    /// proportions the layout used before splitters existed.
-    panel_left_frac: f32,
-    panel_queue_frac: f32,
-    panel_preset_frac: f32,
-    panel_preset_frac_with_path: f32,
-    panel_watch_frac: f32,
+    /// Where every panel is (see dock.rs).
+    dock: dock::Dock,
 
     // dialogs
     add_source_open: bool,
@@ -1898,6 +1898,16 @@ struct App {
     sp_mux_split: String, // "none" | "time" | "parts" | "size"
     sp_chapters: String,
     sp_rx: Option<mpsc::Receiver<SplitMsg>>,
+    /// Muxer inputs being read in the background.
+    sp_probe_tx: mpsc::Sender<MuxProbe>,
+    sp_probe_rx: mpsc::Receiver<MuxProbe>,
+    sp_probe_pending: usize,
+    /// Graphics-card detection still running in the background.
+    gpu_rx: Option<mpsc::Receiver<GpuInfo>>,
+    /// When the previous frame was drawn (real time, for clocks).
+    last_frame: Option<std::time::Instant>,
+    /// The progress bar as drawn: glides towards the real progress.
+    bar_shown: f32,
 
     // Blu-ray authoring window (see the bd module)
     bd: bd::ui::BdDialogState,
@@ -1956,7 +1966,7 @@ impl App {
                 }
             });
         if let Some(code) = picked {
-            let _ = std::fs::write(gui_language_file(), &code);
+            save_setting(LANGUAGE_FILE, &code);
             self.gui_lang = code;
             self.gui_lang_search.clear();
             ui.close_menu();
@@ -1967,11 +1977,11 @@ impl App {
         let ffmpeg_available = ffmpeg_path.is_some();
         let ffprobe_path = find_tool("ffprobe");
         // What graphics-card encoders does the installed ffmpeg offer
-        // on this PC? (One quick `-encoders` listing at start-up.)
-        let gpu_info = match &ffmpeg_path {
-            Some(exe) => detect_gpu(exe),
-            None => GpuInfo::default(),
-        };
+        // on this PC? Asked in the background, so the window opens at
+        // once instead of waiting for ffmpeg and the graphics driver.
+        let gpu_info = GpuInfo::default();
+        let gpu_rx = ffmpeg_path.clone().map(spawn_gpu_detection);
+        let (sp_probe_tx, sp_probe_rx) = mpsc::channel();
 
         // The splash is a treat for the person opening the program; the
         // automatic picture check wants the main window, so it is skipped
@@ -2034,6 +2044,7 @@ impl App {
             simulated: true,
             rx: None,
             preview: EncodePreview::default(),
+            bench: None,
             pending_finish: None,
             ffmpeg_available,
             ffmpeg_path,
@@ -2059,17 +2070,7 @@ impl App {
             path_to_input: String::new(),
             path_scope_input: "Source and output".into(),
             path_error: String::new(),
-            show_queue: true,
-            show_encoding: true,
-            show_presets: true,
-            show_watch: true,
-            show_path_mapping: false,
-            focused_panel: 0,
-            panel_left_frac: 0.635,
-            panel_queue_frac: 0.585,
-            panel_preset_frac: 0.812,
-            panel_preset_frac_with_path: 0.735,
-            panel_watch_frac: 0.52,
+            dock: initial_dock(is_screenshot_mode),
             add_source_open: false,
             dlg_source: String::new(),
             dlg_format: "H.264 (Legacy)".into(),
@@ -2167,6 +2168,12 @@ impl App {
             sp_mux_split: "none".into(),
             sp_chapters: String::new(),
             sp_rx: None,
+            sp_probe_tx,
+            sp_probe_rx,
+            sp_probe_pending: 0,
+            gpu_rx,
+            last_frame: None,
+            bar_shown: 0.0,
             bd: bd::ui::BdDialogState::default(),
             mx: muxer::MuxerUi::default(),
             gui_lang: initial_gui_lang(),
@@ -2571,69 +2578,50 @@ impl App {
         }
     }
 
-    /// Keep the live encoding preview up to date: pick up a finished
-    /// frame grab, and start the next one every PREVIEW_REFRESH_SECS.
+    /// Keep the live encoding preview going: start or stop its player
+    /// and show the newest picture it has ready.
     fn update_preview(&mut self, ctx: &egui::Context) {
-        let Some(idx) = self.current else {
-            let open = self.preview.window_open;
-            self.preview = EncodePreview { window_open: open, ..Default::default() };
+        let window_open = self.preview.window_open;
+        let visible = self.dock.is_showing(dock::Panel::Encoding) || window_open;
+        let Some(idx) = self.current.filter(|_| visible) else {
+            if self.preview.job.is_some() {
+                self.preview = EncodePreview { window_open, ..Default::default() };
+            }
             return;
         };
         if self.preview.job != Some(idx) {
-            let open = self.preview.window_open;
-            self.preview = EncodePreview { window_open: open, job: Some(idx), ..Default::default() };
-        }
-        if let Some(rx) = &self.preview.rx {
-            match rx.try_recv() {
-                Ok(Ok(f)) => {
-                    self.preview.duration = f.duration;
-                    self.preview.frame_secs = f.at_secs;
-                    let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
-                    match &mut self.preview.texture {
-                        Some(t) => t.set(img, egui::TextureOptions::LINEAR),
-                        None => self.preview.texture = Some(ctx.load_texture("encode-preview", img, egui::TextureOptions::LINEAR)),
-                    }
-                    self.preview.rx = None;
+            self.preview = EncodePreview { window_open, job: Some(idx), ..Default::default() };
+            if let Some(job) = self.jobs.get(idx) {
+                if !job.export_video {
+                    self.preview.no_video = true;
+                } else if !self.simulated && Path::new(&job.source).is_file() {
+                    self.preview.player = Some(preview::PreviewPlayer::start(
+                        self.ffmpeg_path.clone().unwrap_or_else(|| "ffmpeg".into()),
+                        self.ffprobe_path.clone().unwrap_or_default(),
+                        job.source.clone(),
+                        ctx.clone(),
+                    ));
                 }
-                Ok(Err(d)) => {
-                    self.preview.duration = d;
-                    if self.preview.texture.is_none() {
-                        self.preview.no_video = true;
-                    }
-                    self.preview.rx = None;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => self.preview.rx = None,
             }
         }
-        if self.simulated || self.paused || self.preview.no_video || self.preview.rx.is_some() {
-            return;
+        let pv = &mut self.preview;
+        let Some(player) = &pv.player else { return };
+        player.update(self.progress, self.paused);
+        let mut newest = None;
+        while let Ok(msg) = player.rx.try_recv() {
+            match msg {
+                preview::PreviewMsg::Duration(d) => pv.duration = d,
+                preview::PreviewMsg::NoVideo => pv.no_video = true,
+                preview::PreviewMsg::Frame { image, at } => newest = Some((image, at)),
+            }
         }
-        let Some(job) = self.jobs.get(idx) else { return };
-        if !job.export_video || !Path::new(&job.source).is_file() {
-            return;
+        if let Some((image, at)) = newest {
+            pv.frame_secs = at;
+            match &mut pv.texture {
+                Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+                None => pv.texture = Some(ctx.load_texture("encode-preview", image, egui::TextureOptions::LINEAR)),
+            }
         }
-        let due = self
-            .preview
-            .last_request
-            .map(|t| t.elapsed().as_secs_f32() >= PREVIEW_REFRESH_SECS)
-            .unwrap_or(true);
-        if !due {
-            return;
-        }
-        self.preview.last_request = Some(std::time::Instant::now());
-        let (tx, rx) = mpsc::channel();
-        let ffmpeg = self.ffmpeg_path.clone().unwrap_or_else(|| "ffmpeg".into());
-        let ffprobe = self.ffprobe_path.clone().unwrap_or_default();
-        let source = job.source.clone();
-        let progress = self.progress;
-        let duration = self.preview.duration;
-        let repaint = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(grab_preview_frame(&ffmpeg, &ffprobe, &source, progress, duration));
-            repaint.request_repaint();
-        });
-        self.preview.rx = Some(rx);
     }
 
     fn finish_current(&mut self, success: bool) {
@@ -2746,10 +2734,8 @@ impl App {
         self.ffmpeg_available = self.ffmpeg_path.is_some();
         // A freshly installed ffmpeg may bring graphics-card encoders
         // with it, so look again.
-        self.gpu_info = match &self.ffmpeg_path {
-            Some(exe) => detect_gpu(exe),
-            None => GpuInfo::default(),
-        };
+        self.gpu_info = GpuInfo::default();
+        self.gpu_rx = self.ffmpeg_path.clone().map(spawn_gpu_detection);
         if self.ffmpeg_available && self.current.is_none() {
             self.simulated = false;
         }
@@ -2762,6 +2748,9 @@ impl App {
         if !self.ffmpeg_available {
             return "Graphics-card encoding needs FFmpeg (Help > Install FFmpeg)."
                 .to_string();
+        }
+        if self.gpu_rx.is_some() {
+            return "Checking the graphics card...".to_string();
         }
         if self.gpu_info.encoders.is_empty() {
             return "No graphics-card encoder was found in FFmpeg — files encode on the regular processor."
@@ -2803,7 +2792,7 @@ impl App {
         let (tx, rx) = mpsc::channel::<String>();
         self.ffmpeg_install_rx = Some(rx);
         std::thread::spawn(move || {
-            let msg = match Command::new(exe).args(&args).output() {
+            let msg = match tool_command(exe).args(&args).output() {
                 Ok(out) if out.status.success() => {
                     "The installer finished. ChimeraCraft is checking for FFmpeg again..."
                         .to_string()
@@ -3098,36 +3087,49 @@ impl App {
         self.sp_status.clear();
     }
 
-    /// Read the tracks inside one file of the mux input list (ffprobe or
-    /// ffmpeg), filling its track rows plus its length and size.
+    /// Read an input's length and tracks in the background (ffprobe can
+    /// take a second or more; the window must not wait for it).
     fn probe_mux_input(&mut self, i: usize) {
-        let Some(input) = self.sp_mux_inputs.get(i).cloned() else {
+        let Some(path) = self.sp_mux_inputs.get(i).map(|i| i.path.clone()) else {
             return;
         };
         let probe = self.ffprobe_path.clone().unwrap_or_default();
         let ff = self.ffmpeg_path.clone().unwrap_or_default();
-        let duration = probe_duration_secs(&input.path, &probe);
-        let size = std::fs::metadata(&input.path).map(|m| m.len()).unwrap_or(0);
-        match probe_streams(&input.path, &probe, &ff) {
-            Ok(streams) => {
-                let n = streams.len();
-                if let Some(inp) = self.sp_mux_inputs.get_mut(i) {
+        let tx = self.sp_probe_tx.clone();
+        self.sp_probe_pending += 1;
+        self.sp_status = format!("Reading the tracks in {}...", file_name(&path));
+        std::thread::spawn(move || {
+            let duration = probe_duration_secs(&path, &probe);
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let streams = probe_streams(&path, &probe, &ff);
+            let _ = tx.send(MuxProbe { path, duration, size, streams });
+        });
+    }
+
+    /// Pick up Muxer inputs that have finished being read.
+    fn tick_mux_probes(&mut self) {
+        while let Ok(p) = self.sp_probe_rx.try_recv() {
+            self.sp_probe_pending = self.sp_probe_pending.saturating_sub(1);
+            // Removed from the list in the meantime: nothing to fill in.
+            let Some(inp) = self.sp_mux_inputs.iter_mut().find(|i| i.path == p.path) else {
+                continue;
+            };
+            inp.duration_secs = p.duration;
+            inp.size_bytes = p.size;
+            match p.streams {
+                Ok(streams) => {
+                    self.sp_status = format!("Read {} track(s) from {}.", streams.len(), file_name(&p.path));
                     inp.streams = streams;
-                    inp.duration_secs = duration;
-                    inp.size_bytes = size;
                     inp.error.clear();
                 }
-                self.sp_status = format!("Read {} track(s) from {}.", n, file_name(&input.path));
-            }
-            Err(e) => {
-                if let Some(inp) = self.sp_mux_inputs.get_mut(i) {
+                Err(e) => {
                     inp.streams.clear();
                     inp.error = e.clone();
-                    inp.duration_secs = duration;
-                    inp.size_bytes = size;
+                    self.sp_status = e;
                 }
-                self.sp_status = e;
             }
+            // Row positions may have changed under a selected track.
+            self.mx.sel_track = None;
         }
     }
 
@@ -3841,7 +3843,7 @@ fn parse_hw_encoders(listing: &str) -> Vec<String> {
 /// Run `ffmpeg -encoders` on the given executable and return the
 /// hardware encoders it offers (empty when ffmpeg cannot be run).
 fn detect_hw_encoders(ffmpeg_exe: &str) -> Vec<String> {
-    match Command::new(ffmpeg_exe)
+    match tool_command(ffmpeg_exe)
         .args(["-hide_banner", "-encoders"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -3878,7 +3880,7 @@ fn hw_encoders_cached(ffmpeg_exe: &str) -> Vec<String> {
 /// then the encoder family that ffmpeg reported.
 fn detect_gpu_name(encoders: &[String]) -> String {
     // NVIDIA: nvidia-smi ships with the driver and answers at once.
-    if let Ok(out) = Command::new("nvidia-smi")
+    if let Ok(out) = tool_command("nvidia-smi")
         .args([
             "--query-gpu=name",
             "--format=csv,noheader",
@@ -3896,7 +3898,7 @@ fn detect_gpu_name(encoders: &[String]) -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = Command::new("powershell")
+        if let Ok(out) = tool_command("powershell")
             .args([
                 "-NoProfile",
                 "-Command",
@@ -3920,7 +3922,7 @@ fn detect_gpu_name(encoders: &[String]) -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("system_profiler")
+        if let Ok(out) = tool_command("system_profiler")
             .args(["SPDisplaysDataType"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -3942,7 +3944,7 @@ fn detect_gpu_name(encoders: &[String]) -> String {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = Command::new("lspci")
+        if let Ok(out) = tool_command("lspci")
             .args(["-nn"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -3984,6 +3986,14 @@ fn detect_gpu_name(encoders: &[String]) -> String {
 }
 
 /// Full start-up detection for one ffmpeg executable.
+fn spawn_gpu_detection(ffmpeg_exe: String) -> mpsc::Receiver<GpuInfo> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(detect_gpu(&ffmpeg_exe));
+    });
+    rx
+}
+
 fn detect_gpu(ffmpeg_exe: &str) -> GpuInfo {
     let encoders = hw_encoders_cached(ffmpeg_exe);
     let name = detect_gpu_name(&encoders);
@@ -4802,7 +4812,7 @@ fn probe_source_fps(ffprobe_exe: &str, src: &str) -> Option<f32> {
     if ffprobe_exe.trim().is_empty() {
         return None;
     }
-    let out = Command::new(ffprobe_exe)
+    let out = tool_command(ffprobe_exe)
         .args([
             "-v",
             "error",
@@ -5382,11 +5392,11 @@ fn run_ffmpeg_pass(exe: &str, args: &[String], total_secs: f32, offset: f32, sca
     // bar keeps moving whichever form a given build emits.
     let mut full_args: Vec<String> = vec!["-progress".into(), "pipe:2".into()];
     full_args.extend(args.iter().cloned());
-    let mut child = match Command::new(exe).args(&full_args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+    let mut child = match tool_command(exe).args(&full_args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(_) => return false,
     };
-    let _running = RunningChild::register(child.id());
+    let _running = RunningChild::register(&mut child);
     let mut total = total_secs;
     let mut last_permille: i32 = -1;
     let keep_going = if let Some(stderr) = child.stderr.take() {
@@ -5499,7 +5509,7 @@ fn run_ffmpeg_encode(job: Job, tx: mpsc::Sender<EncodeMsg>, ffmpeg_exe: &str, ff
     // box reader (progress reporting only; the encode itself is ffmpeg's).
     let mut total_secs: f32 = 0.0;
     if !ffprobe_exe.is_empty() {
-        if let Ok(out) = Command::new(ffprobe_exe)
+        if let Ok(out) = tool_command(ffprobe_exe)
             .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", &src])
             .output()
         {
@@ -6296,7 +6306,7 @@ fn probe_streams(
         return Err(format!("That file was not found: {}", path));
     }
     if !ffprobe_exe.is_empty() {
-        let out = Command::new(ffprobe_exe)
+        let out = tool_command(ffprobe_exe)
             .args([
                 "-v",
                 "error",
@@ -6317,7 +6327,7 @@ fn probe_streams(
         return Ok(streams);
     }
     if !ffmpeg_exe.is_empty() {
-        let out = Command::new(ffmpeg_exe)
+        let out = tool_command(ffmpeg_exe)
             .args(["-hide_banner", "-i", path])
             .output()
             .map_err(|e| format!("Could not read the file's streams: {}", e))?;
@@ -6529,16 +6539,23 @@ fn segment_secs_for_part_size(src_size: u64, duration_secs: f32, part_bytes: u64
 // ---------- ffmpeg processes still running ----------
 
 /// Process ids of the ffmpeg runs in progress, so closing the program
-/// stops them too instead of leaving a conversion running unseen.
-static RUNNING_FFMPEG: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// stops them too instead of leaving a conversion running unseen. The
+/// flag is set once the program is closing: anything started after that
+/// is stopped straight away (stopping a graphics-card encode looks like a
+/// card failure, and its fallback used to start a new one on the way out).
+static RUNNING_FFMPEG: std::sync::Mutex<(bool, Vec<u32>)> = std::sync::Mutex::new((false, Vec::new()));
 
 /// Registers an ffmpeg process while it runs; forgets it when dropped.
 struct RunningChild(u32);
 
 impl RunningChild {
-    fn register(pid: u32) -> Self {
-        if let Ok(mut v) = RUNNING_FFMPEG.lock() {
-            v.push(pid);
+    fn register(child: &mut std::process::Child) -> Self {
+        let pid = child.id();
+        if let Ok(mut r) = RUNNING_FFMPEG.lock() {
+            if r.0 {
+                let _ = child.kill();
+            }
+            r.1.push(pid);
         }
         RunningChild(pid)
     }
@@ -6546,24 +6563,30 @@ impl RunningChild {
 
 impl Drop for RunningChild {
     fn drop(&mut self) {
-        if let Ok(mut v) = RUNNING_FFMPEG.lock() {
-            v.retain(|p| *p != self.0);
+        if let Ok(mut r) = RUNNING_FFMPEG.lock() {
+            r.1.retain(|p| *p != self.0);
         }
     }
 }
 
 /// Stop every ffmpeg run this program started (called when it closes).
 fn stop_running_ffmpeg() {
-    let pids: Vec<u32> = RUNNING_FFMPEG.lock().map(|v| v.clone()).unwrap_or_default();
+    let pids: Vec<u32> = RUNNING_FFMPEG
+        .lock()
+        .map(|mut r| {
+            r.0 = true;
+            r.1.clone()
+        })
+        .unwrap_or_default();
     for pid in pids {
         #[cfg(target_os = "windows")]
-        let _ = Command::new("taskkill")
+        let _ = tool_command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
         #[cfg(not(target_os = "windows"))]
-        let _ = Command::new("kill")
+        let _ = tool_command("kill")
             .arg(pid.to_string())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -6573,68 +6596,36 @@ fn stop_running_ffmpeg() {
 
 // ---------- live video preview while encoding ----------
 
-/// One preview picture grabbed from the source by ffmpeg.
-struct PreviewFrame {
-    rgba: Vec<u8>,
-    width: u32,
-    height: u32,
-    at_secs: f32,
-    duration: f32,
+/// Something is running (encode, mux, search...): keep drawing steadily.
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Wake the window 120 times a second while BUSY (the screen's own
+/// refresh rate caps it on slower displays). egui's timed repaints wait on
+/// the Windows event timer, which is only good to about 15 ms and made the
+/// frames come unevenly; a sleeping thread keeps a steady beat.
+fn start_frame_ticker(ctx: egui::Context) {
+    std::thread::spawn(move || loop {
+        if BUSY.load(Ordering::Relaxed) {
+            ctx.request_repaint();
+            std::thread::sleep(Duration::from_micros(8_333));
+        } else {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    });
 }
 
-/// The Encoding panel's live preview: a picture of the video at the
-/// point the encode has reached, refreshed every couple of seconds.
+/// The Encoding panel's live preview: the source video playing from the
+/// point the encode has reached (see preview.rs).
 #[derive(Default)]
 struct EncodePreview {
     texture: Option<egui::TextureHandle>,
-    /// A frame being grabbed in the background (Err carries the
-    /// duration when no picture could be made, e.g. audio-only files).
-    rx: Option<mpsc::Receiver<Result<PreviewFrame, f32>>>,
+    player: Option<preview::PreviewPlayer>,
     job: Option<usize>,
     duration: f32,
     frame_secs: f32,
-    last_request: Option<std::time::Instant>,
     no_video: bool,
     /// The larger "Encoding Preview" window is open.
     window_open: bool,
-}
-
-/// How often a new preview picture is grabbed while encoding.
-const PREVIEW_REFRESH_SECS: f32 = 1.5;
-
-/// Grab the frame at `progress` (0..1) of `source` as a small RGBA picture.
-/// Runs on a background thread; never touches the file being written.
-fn grab_preview_frame(ffmpeg: &str, ffprobe: &str, source: &str, progress: f32, known_duration: f32) -> Result<PreviewFrame, f32> {
-    let duration = if known_duration > 0.0 {
-        known_duration
-    } else {
-        probe_duration_secs(source, ffprobe)
-    };
-    let at = preview_seek_secs(duration, progress);
-    let out = Command::new(ffmpeg)
-        .args([
-            "-hide_banner", "-loglevel", "error",
-            "-ss", &format!("{:.3}", at),
-            "-i", source,
-            "-frames:v", "1", "-an", "-sn",
-            "-vf", "scale=480:-2",
-            "-f", "image2pipe", "-vcodec", "png", "-",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(out) = out else { return Err(duration) };
-    if out.stdout.is_empty() {
-        return Err(duration);
-    }
-    match image::load_from_memory(&out.stdout) {
-        Ok(img) => {
-            let img = img.to_rgba8();
-            let (width, height) = img.dimensions();
-            Ok(PreviewFrame { rgba: img.into_raw(), width, height, at_secs: at, duration })
-        }
-        Err(_) => Err(duration),
-    }
 }
 
 /// Where to grab the preview picture: the encode's position, kept half
@@ -6697,7 +6688,7 @@ fn preview_caption(pv: &EncodePreview, elapsed_progress: f32) -> String {
 
 fn probe_duration_secs(path: &str, ffprobe_exe: &str) -> f32 {
     if !ffprobe_exe.is_empty() {
-        if let Ok(out) = Command::new(ffprobe_exe)
+        if let Ok(out) = tool_command(ffprobe_exe)
             .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
             .output()
         {
@@ -6720,11 +6711,11 @@ fn run_tool_pass(exe: &str, args: &[String], total_secs: f32, tx: &mpsc::Sender<
     // as well as '\n' so updates arrive during the run.
     let mut full_args: Vec<String> = vec!["-progress".into(), "pipe:2".into()];
     full_args.extend(args.iter().cloned());
-    let mut child = match Command::new(exe).args(&full_args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
+    let mut child = match tool_command(exe).args(&full_args).stdout(Stdio::null()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(_) => return false,
     };
-    let _running = RunningChild::register(child.id());
+    let _running = RunningChild::register(&mut child);
     let mut total = total_secs;
     let mut last_permille: i32 = -1;
     let keep_going = if let Some(stderr) = child.stderr.take() {
@@ -7241,9 +7232,86 @@ struct MediaInfo {
     height: u32,
 }
 
+/// Windows: start a helper program without flashing up a console window.
+#[cfg(target_os = "windows")]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A helper program (ffmpeg, ffprobe, ...) set up to run unseen: no
+/// console window and no keyboard input.
+pub(crate) fn tool_command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// What is known about the source files shown on screen, so the window
+/// never waits for ffprobe while it is drawing.
+struct KnownMedia {
+    checked: std::time::Instant,
+    size: u64,
+    modified: Option<SystemTime>,
+    /// None while ffprobe is still reading it in the background.
+    info: Option<MediaInfo>,
+}
+
+static KNOWN_MEDIA: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, KnownMedia>>> =
+    std::sync::Mutex::new(None);
+
+/// Length, picture size and file size of `path` - answered at once from
+/// memory. The first time (or when the file has changed) it is read in
+/// the background and the window redraws when the answer is in.
+fn media_info_cached(path: &Path, ffprobe: Option<&str>, ctx: &egui::Context) -> (MediaInfo, u64) {
+    let Ok(mut guard) = KNOWN_MEDIA.lock() else {
+        return (MediaInfo::default(), 0);
+    };
+    let known = guard.get_or_insert_with(Default::default);
+    if let Some(k) = known.get(path) {
+        if k.checked.elapsed() < Duration::from_secs(2) {
+            return (k.info.unwrap_or_default(), k.size);
+        }
+    }
+    let meta = std::fs::metadata(path).ok();
+    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    if let Some(k) = known.get_mut(path) {
+        if k.size == size && k.modified == modified {
+            k.checked = std::time::Instant::now();
+            return (k.info.unwrap_or_default(), size);
+        }
+    }
+    known.insert(
+        path.to_path_buf(),
+        KnownMedia { checked: std::time::Instant::now(), size, modified, info: None },
+    );
+    let (path, ffprobe, ctx) = (path.to_path_buf(), ffprobe.map(str::to_string), ctx.clone());
+    std::thread::spawn(move || {
+        let info = probe_media(&path, ffprobe.as_deref());
+        if let Ok(mut guard) = KNOWN_MEDIA.lock() {
+            if let Some(k) = guard.as_mut().and_then(|m| m.get_mut(&path)) {
+                k.info = Some(info);
+            }
+        }
+        ctx.request_repaint();
+    });
+    (MediaInfo::default(), size)
+}
+
+/// One Muxer input read in the background: its length, size and tracks.
+struct MuxProbe {
+    path: String,
+    duration: f32,
+    size: u64,
+    streams: Result<Vec<MediaStream>, String>,
+}
+
 /// Is `exe` runnable?
 fn tool_runs(exe: &str) -> bool {
-    Command::new(exe)
+    tool_command(exe)
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -7271,6 +7339,12 @@ fn tool_candidate_dirs(name: &str) -> Vec<PathBuf> {
         r"C:\Program Files\ffmpeg\bin",
         r"C:\ProgramData\chocolatey\bin",
     ] {
+        dirs.push(PathBuf::from(base));
+    }
+    // A program started from the Mac's Finder or Dock isn't told about
+    // Homebrew's folders, so look there directly.
+    #[cfg(not(target_os = "windows"))]
+    for base in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] {
         dirs.push(PathBuf::from(base));
     }
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
@@ -7316,7 +7390,7 @@ fn find_tool(name: &str) -> Option<String> {
             }
         }
     }
-    let exe_name = format!("{}.exe", name);
+    let exe_name = format!("{}{}", name, std::env::consts::EXE_SUFFIX);
     for dir in tool_candidate_dirs(name) {
         let cand = dir.join(&exe_name);
         if cand.is_file() {
@@ -7409,7 +7483,7 @@ fn ffmpeg_install_instructions() -> &'static str {
 fn probe_media(path: &Path, ffprobe: Option<&str>) -> MediaInfo {
     let mut info = MediaInfo::default();
     if let Some(exe) = ffprobe.filter(|s| !s.is_empty()) {
-        if let Ok(out) = Command::new(exe)
+        if let Ok(out) = tool_command(exe)
             .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
             .arg(path)
             .output()
@@ -7418,7 +7492,7 @@ fn probe_media(path: &Path, ffprobe: Option<&str>) -> MediaInfo {
                 info.duration_secs = s.trim().parse::<f32>().unwrap_or(0.0);
             }
         }
-        if let Ok(out) = Command::new(exe)
+        if let Ok(out) = tool_command(exe)
             .args([
                 "-v", "error", "-select_streams", "v:0", "-show_entries",
                 "stream=width,height", "-of", "csv=p=0",
@@ -7804,65 +7878,6 @@ fn save_color_image(img: &egui::ColorImage, path: &Path) -> bool {
 }
 
 // ---------- drawing helpers ----------
-fn draw_panel_frame(ui: &egui::Ui, rect: Rect, focused: bool, pal: &Palette) {
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, pal.panel);
-    let stroke = if focused {
-        Stroke::new(1.5, pal.focus_border)
-    } else {
-        Stroke::new(1.0, pal.border)
-    };
-    painter.rect_stroke(rect, 0.0, stroke);
-}
-
-/// Keep a panel splitter fraction inside sane bounds, so a panel can
-/// be shrunk but never dragged away completely (or past its neighbour).
-fn clamp_panel_frac(frac: f32, min: f32, max: f32) -> f32 {
-    frac.clamp(min, max)
-}
-
-/// One draggable divider between two panels: an invisible grab strip
-/// along the join, with a thin line that lights up while it is
-/// hovered or dragged. `drag_horizontal` is true for the vertical
-/// divider between the left and right columns (it moves left/right);
-/// false for a horizontal divider between stacked panels (it moves
-/// up/down). The caller reads `response.drag_delta()` and moves the
-/// matching splitter fraction by `delta / available size`.
-fn panel_splitter(
-    ui: &egui::Ui,
-    rect: Rect,
-    drag_horizontal: bool,
-    pal: &Palette,
-    id_salt: &str,
-) -> egui::Response {
-    let resp = ui
-        .interact(rect, ui.id().with(id_salt), egui::Sense::drag())
-        .on_hover_cursor(if drag_horizontal {
-            egui::CursorIcon::ResizeHorizontal
-        } else {
-            egui::CursorIcon::ResizeVertical
-        })
-        .on_hover_text("Drag to resize");
-    let line = if drag_horizontal {
-        Rect::from_min_size(
-            egui::pos2(rect.center().x - 1.0, rect.min.y),
-            Vec2::new(2.0, rect.height()),
-        )
-    } else {
-        Rect::from_min_size(
-            egui::pos2(rect.min.x, rect.center().y - 1.0),
-            Vec2::new(rect.width(), 2.0),
-        )
-    };
-    let colour = if resp.hovered() || resp.dragged() {
-        pal.muted
-    } else {
-        pal.border
-    };
-    ui.painter().rect_filled(line, 0.0, colour);
-    resp
-}
-
 fn draw_disclosure(painter: &egui::Painter, center: egui::Pos2, expanded: bool, color: Color32) {
     let s = 4.2;
     let pts = if expanded {
@@ -7891,54 +7906,12 @@ fn paint_text(painter: &egui::Painter, pos: egui::Pos2, text: &str, size: f32, c
     );
 }
 
-/// Draws the tab strip; returns true when the close (x) was clicked.
 /// Space between a panel's frame and everything inside it, so no
 /// toolbar button or table touches or crosses the frame lines (the tab
 /// strip ends 21 px below the panel's top edge).
 const PANEL_PAD_X: f32 = 5.0;
 const PANEL_PAD_TOP: f32 = 25.0;
 const PANEL_PAD_BOTTOM: f32 = 5.0;
-
-fn tab_strip(ui: &egui::Ui, rect: Rect, title: &str, active: bool, pal: &Palette) -> bool {
-    let painter = ui.painter();
-    painter.rect_filled(
-        Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 21.0)),
-        0.0,
-        pal.tab_bg,
-    );
-    painter.line_segment(
-        [egui::pos2(rect.min.x, rect.min.y + 21.0), egui::pos2(rect.max.x, rect.min.y + 21.0)],
-        Stroke::new(1.0, pal.border),
-    );
-    let tab_w = (title.len() as f32) * 6.2 + 34.0;
-    let tab_rect = Rect::from_min_size(rect.min, Vec2::new(tab_w, 21.0));
-    painter.rect_filled(tab_rect, 0.0, pal.tab_active);
-    if active {
-        painter.line_segment(
-            [egui::pos2(tab_rect.min.x, tab_rect.max.y - 1.0), egui::pos2(tab_rect.max.x, tab_rect.max.y - 1.0)],
-            Stroke::new(1.5, pal.focus_border),
-        );
-    }
-    paint_text(painter, egui::pos2(rect.min.x + 7.0, rect.min.y + 10.5), title, 11.0, pal.text);
-    // close x
-    let close_rect = Rect::from_min_size(
-        egui::pos2(rect.min.x + tab_w - 18.0, rect.min.y + 3.0),
-        Vec2::new(15.0, 15.0),
-    );
-    paint_text(painter, egui::pos2(close_rect.min.x + 3.0, close_rect.min.y + 8.0), "x", 11.0, pal.muted);
-    // little panel-menu glyph on the right (three short lines)
-    for dy in [-3.0f32, 0.0, 3.0] {
-        painter.line_segment(
-            [
-                egui::pos2(rect.max.x - 18.0, rect.min.y + 10.5 + dy),
-                egui::pos2(rect.max.x - 8.0, rect.min.y + 10.5 + dy),
-            ],
-            Stroke::new(1.2, pal.muted),
-        );
-    }
-    ui.interact(close_rect, ui.id().with(("close_tab", title)), Sense::click())
-        .clicked()
-}
 
 fn table_header(ui: &egui::Ui, rect: Rect, cols: &[(&str, f32)], pal: &Palette) {
     let painter = ui.painter();
@@ -7947,10 +7920,34 @@ fn table_header(ui: &egui::Ui, rect: Rect, cols: &[(&str, f32)], pal: &Palette) 
         [egui::pos2(rect.min.x, rect.max.y - 0.5), egui::pos2(rect.max.x, rect.max.y - 0.5)],
         Stroke::new(1.0, pal.border),
     );
-    for (label, frac) in cols {
+    for (i, (label, frac)) in cols.iter().enumerate() {
         let x = rect.min.x + rect.width() * frac + 4.0;
-        paint_text(painter, egui::pos2(x, rect.center().y), label, 11.0, pal.muted);
+        let end = rect.min.x + rect.width() * cols.get(i + 1).map_or(1.0, |c| c.1);
+        text_in(painter, egui::pos2(x, rect.center().y), end - x - 4.0, label, 11.0, pal.muted);
     }
+}
+
+/// Left-aligned text centred on `pos.y`, shortened with "…" to stay within
+/// `max_width`. Returns the width used.
+fn text_in(painter: &egui::Painter, pos: egui::Pos2, max_width: f32, text: &str, size: f32, color: Color32) -> f32 {
+    if max_width < 6.0 || text.is_empty() {
+        return 0.0;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = painter.layout_job(job);
+    let used = galley.size();
+    painter.galley(pos - Vec2::new(0.0, used.y / 2.0), galley, color);
+    used.x
+}
+
+/// Centred, wrapped text: draw the galley at its top-centre point.
+fn centred_text(ui: &egui::Ui, text: &str, max_width: f32, size: f32, color: Color32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(size), color, max_width.max(40.0));
+    job.halign = egui::Align::Center;
+    ui.painter().layout_job(job)
 }
 
 /// A full-width button for the button columns beside the Muxer's lists.
@@ -8016,18 +8013,20 @@ fn toolbar_button(ui: &mut egui::Ui, label: &str, tooltip: &str, enabled: bool, 
     resp.on_hover_text(tooltip)
 }
 
-fn pill_text(ui: &egui::Ui, center: egui::Pos2, text: &str, pal: &Palette) {
-    let painter = ui.painter();
-    let w = text.len() as f32 * 6.0 + 26.0;
-    let rect = Rect::from_center_size(center, Vec2::new(w, 22.0));
-    painter.rect_filled(rect, 11.0, pal.pill_bg);
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(11.5),
-        pal.text,
+/// A rounded note, at most `max_width` wide (the words wrap to fit).
+/// `center` is the middle of its first line. Returns its outline.
+fn pill_text(ui: &egui::Ui, center: egui::Pos2, text: &str, max_width: f32, pal: &Palette) -> Rect {
+    let galley = centred_text(ui, text, max_width - 28.0, 11.5, pal.text);
+    let size = galley.size();
+    let rect = Rect::from_min_size(
+        egui::pos2(center.x - size.x / 2.0 - 22.0, center.y - 11.0),
+        Vec2::new(size.x + 44.0, (size.y + 8.0).max(22.0)),
     );
+    let limit = Rect::from_center_size(rect.center(), Vec2::new(max_width, rect.height()));
+    let rect = rect.intersect(limit);
+    ui.painter().rect_filled(rect, 11.0, pal.pill_bg);
+    ui.painter().galley(egui::pos2(center.x, rect.center().y - size.y / 2.0), galley, pal.text);
+    rect
 }
 
 // ---------- the program's picture ----------
@@ -8196,6 +8195,35 @@ mod win_icon {
                 }
             }
         }
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(event: i32, flags: u32, item1: *const u8, item2: *const u8);
+    }
+
+    /// After an install or update, Windows can go on showing the icon it
+    /// remembered for the old program file (blank, if that one had none).
+    /// The first time each version runs from each place, ask Explorer to
+    /// read icons again - the documented way, nothing is deleted.
+    pub fn refresh_after_update() {
+        std::thread::spawn(|| {
+            let (Ok(exe), Ok(base)) = (std::env::current_exe(), std::env::var("LOCALAPPDATA")) else {
+                return;
+            };
+            let stamp = format!("{} {}", env!("CARGO_PKG_VERSION"), exe.display());
+            let dir = std::path::Path::new(&base).join("ChimeraCraft");
+            let file = dir.join("icon-refreshed.txt");
+            if std::fs::read_to_string(&file).map(|s| s == stamp).unwrap_or(false) {
+                return;
+            }
+            const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+            const SHCNF_FLUSHNOWAIT: u32 = 0x3000;
+            // SAFETY: a plain notification that takes no data.
+            unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSHNOWAIT, std::ptr::null(), std::ptr::null()) };
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(&file, stamp);
+        });
     }
 
     /// Called every frame: checks on the first 20 frames, then every 10th.
@@ -8734,13 +8762,63 @@ fn draw_splash(ui: &mut egui::Ui, pal: &Palette, time: f32, logo: Option<&egui::
 }
 
 // ---------- main ----------
-fn gui_language_file() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("gui-language.txt");
+const LANGUAGE_FILE: &str = "gui-language.txt";
+const SCALE_FILE: &str = "gui-scale.txt";
+const LAYOUT_FILE: &str = "layout.json";
+
+/// The folder this person's choices (language, size, panel layout) are kept
+/// in. Not next to the program: that can't be written to once it is
+/// installed in Program Files or /usr/bin.
+fn settings_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("MEDIA_ENCODER_CONFIG_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("chimeracraft_test_{}", std::process::id())));
+    }
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(target_os = "windows") {
+        var("APPDATA").map(|d| d.join("ChimeraCraft"))
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|d| d.join("Library/Application Support/ChimeraCraft"))
+    } else {
+        var("XDG_CONFIG_HOME")
+            .or_else(|| var("HOME").map(|d| d.join(".config")))
+            .map(|d| d.join("chimeracraft"))
+    }
+}
+
+/// Read a saved choice; older versions kept them next to the program.
+fn load_setting(name: &str) -> Option<String> {
+    let old = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(name)));
+    settings_dir()
+        .map(|d| d.join(name))
+        .into_iter()
+        .chain(old)
+        .find_map(|p| std::fs::read_to_string(p).ok())
+}
+
+fn save_setting(name: &str, text: &str) {
+    if let Some(dir) = settings_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        // Written beside and swapped in, so a crash can't leave half a file.
+        let part = dir.join(format!("{name}.new"));
+        if std::fs::write(&part, text).is_ok() {
+            let _ = std::fs::rename(&part, dir.join(name));
         }
     }
-    PathBuf::from("gui-language.txt")
+}
+
+/// The panel arrangement to start with: the saved one, or the standard one
+/// (always the standard one for screenshots, unless MEDIA_ENCODER_LAYOUT
+/// names a layout file to show).
+fn initial_dock(screenshot_mode: bool) -> dock::Dock {
+    let saved = match std::env::var("MEDIA_ENCODER_LAYOUT") {
+        Ok(path) => std::fs::read_to_string(path).ok(),
+        Err(_) if screenshot_mode || cfg!(test) => None,
+        Err(_) => load_setting(LAYOUT_FILE),
+    };
+    saved.and_then(|s| dock::Dock::from_json(&s)).unwrap_or_default()
 }
 
 fn initial_gui_lang() -> String {
@@ -8749,7 +8827,7 @@ fn initial_gui_lang() -> String {
             return v;
         }
     }
-    if let Ok(v) = std::fs::read_to_string(gui_language_file()) {
+    if let Some(v) = load_setting(LANGUAGE_FILE) {
         let v = v.trim().to_string();
         if LANGUAGES_KNOWN.contains(&v.as_str()) {
             return v;
@@ -8775,14 +8853,6 @@ fn clamp_ui_scale(v: f32) -> f32 {
     }
 }
 
-fn ui_scale_file() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("gui-scale.txt");
-        }
-    }
-    PathBuf::from("gui-scale.txt")
-}
 
 /// The starting size: an explicit `MEDIA_ENCODER_UI_SCALE` wins
 /// (used for previews); a normal start reads the remembered choice
@@ -8797,7 +8867,7 @@ fn initial_ui_scale(screenshot_mode: bool) -> f32 {
     if screenshot_mode {
         return 1.0;
     }
-    if let Ok(v) = std::fs::read_to_string(ui_scale_file()) {
+    if let Some(v) = load_setting(SCALE_FILE) {
         if let Ok(parsed) = v.trim().parse::<f32>() {
             return clamp_ui_scale(parsed);
         }
@@ -8806,7 +8876,7 @@ fn initial_ui_scale(screenshot_mode: bool) -> f32 {
 }
 
 fn save_ui_scale(scale: f32) {
-    let _ = std::fs::write(ui_scale_file(), format!("{:.3}", clamp_ui_scale(scale)));
+    save_setting(SCALE_FILE, &format!("{:.3}", clamp_ui_scale(scale)));
 }
 
 /// The nearest offered size above `v` (or the largest when at the top).
@@ -8984,7 +9054,14 @@ fn main() -> eframe::Result<()> {
         // follow, and can also be resized by their draggable dividers).
         .with_resizable(true)
         .with_inner_size([1510.0, 799.0])
-        .with_min_inner_size([900.0, 600.0]);
+        .with_min_inner_size([640.0, 420.0]);
+    // Dev-only: MEDIA_ENCODER_WINDOW=900x600 starts at that size.
+    if let Some((w, h)) = std::env::var("MEDIA_ENCODER_WINDOW")
+        .ok()
+        .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+    {
+        viewport = viewport.with_inner_size([w, h]);
+    }
     // The attached picture is also the window's icon (title bar and
     // taskbar button), so the program is recognisable at a glance.
     // Scaled to 256x256 first: the full-size picture made Windows
@@ -8999,6 +9076,9 @@ fn main() -> eframe::Result<()> {
             viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
         }
     }
+    if args.bench.is_some() {
+        viewport = viewport.with_active(false);
+    }
     native_options.viewport = viewport;
     #[cfg(target_os = "macos")]
     if screenshot_mode {
@@ -9009,6 +9089,14 @@ fn main() -> eframe::Result<()> {
     }
 
     let mut app = App::new(args.screenshot.clone(), args.test_browse, args.test_settings, args.test_presets, args.test_atmos, args.test_disc, args.test_splitter, args.test_demux, args.test_about, args.test_bd, args.test_ffmpeg_install);
+    #[cfg(target_os = "windows")]
+    if !screenshot_mode && args.bench.is_none() {
+        win_icon::refresh_after_update();
+    }
+    if let Some(secs) = args.bench {
+        app.bench = Some(bench::Bench::new(secs));
+        app.splash_done = true;
+    }
     if args.test_preview {
         let source = std::env::var("MEDIA_ENCODER_PREVIEW_SOURCE")
             .unwrap_or_else(|_| r"D:\Videos\Episode 1.mp4".to_string());
@@ -9034,6 +9122,7 @@ fn main() -> eframe::Result<()> {
             // so the two don't fight over the zoom factor.
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             load_system_fonts(&cc.egui_ctx);
+            start_frame_ticker(cc.egui_ctx.clone());
             // No forced theme here: eframe has already applied the OS
             // light/dark theme, and the panels follow it via the palette.
             Box::new(app)
@@ -9063,7 +9152,22 @@ impl eframe::App for App {
         ]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let Some(mut bench) = self.bench.take() else {
+            self.draw_frame(ctx);
+            return;
+        };
+        let force = self.current.is_none();
+        let t = bench.frame_start(ctx, frame, force);
+        self.draw_frame(ctx);
+        bench.frame_end(t);
+        self.bench = Some(bench);
+    }
+}
+
+impl App {
+    /// Draw one frame of the whole program.
+    fn draw_frame(&mut self, ctx: &egui::Context) {
         // Keep the program picture on the title bar, taskbar and Alt+Tab
         // (see win_icon): checked on the first frames, then every 10th
         // (the app repaints at least twice a second, so every ~5 s idle).
@@ -9113,11 +9217,19 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        let dt = ctx.input(|i| i.predicted_dt).min(0.25);
+        // Real time since the last frame. (egui's predicted_dt is always
+        // 1/60 s, which made the Elapsed clock and the splash run at the
+        // wrong speed whenever frames were faster or slower than that.)
+        let now = std::time::Instant::now();
+        let dt = self
+            .last_frame
+            .replace(now)
+            .map(|t| (now - t).as_secs_f32())
+            .unwrap_or(0.0);
 
         // ---- start-up splash: the cat turns into the dog ----
         if !self.splash_done {
-            self.splash_time += dt;
+            self.splash_time += dt.min(0.1);
             let skipped = ctx.input(|i| {
                 i.pointer.any_click()
                     || i.events
@@ -9156,16 +9268,39 @@ impl eframe::App for App {
         self.tick_file_search();
         self.tick_splitter();
         self.tick_browse();
+        self.tick_mux_probes();
+        self.update_preview(ctx);
+        if let Some(rx) = &self.gpu_rx {
+            match rx.try_recv() {
+                Ok(info) => {
+                    self.gpu_info = info;
+                    self.gpu_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.gpu_rx = None,
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+            }
+        }
+        // ffmpeg reports its position about twice a second; gliding
+        // between reports keeps the bar moving instead of stepping.
+        if self.bar_shown > self.progress {
+            self.bar_shown = self.progress; // a new job: start again
+        } else {
+            self.bar_shown += (self.progress - self.bar_shown) * (1.0 - (-dt * 4.0).exp());
+        }
         // Keep repainting while an encode runs, even if the
         // Encoding panel is closed/hidden: progress messages are
         // drained in tick_encoding above, but with no frame being
         // drawn they would sit unseen and the bar (and the queue
         // status) would look frozen until something else repainted.
-        if self.search_searching
+        let busy = self.search_searching
             || self.sp_running
             || self.browse_loading
-            || (self.current.is_some() && !self.paused)
-        {
+            || self.sp_probe_pending > 0
+            || (self.current.is_some() && !self.paused);
+        // Minimised: nothing to see, just keep the work moving along.
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        BUSY.store(busy && !minimized, Ordering::Relaxed);
+        if busy {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
 
@@ -9248,9 +9383,7 @@ impl eframe::App for App {
                             ui.close_menu();
                         }
                         if ui.button("Path Mapping...").clicked() {
-                            self.show_watch = true;
-                            self.show_path_mapping = true;
-                            self.focused_panel = 4;
+                            self.dock.open(dock::Panel::PathMap);
                             ui.close_menu();
                         }
                         if ui.button("Muxer (mux, split, join, demux)...").clicked() {
@@ -9322,16 +9455,26 @@ impl eframe::App for App {
                         }
                     });
                     ui.menu_button(menu_text(self.t("Window")), |ui| {
-                        let l_queue = self.t("Queue");
-                        let l_enc = self.t("Encoding");
-                        let l_pres = self.t("Preset Browser");
-                        let l_watch = self.t("Watch Folders");
-                        let l_path = self.t("Path Mapping");
-                        ui.checkbox(&mut self.show_queue, l_queue);
-                        ui.checkbox(&mut self.show_encoding, l_enc);
-                        ui.checkbox(&mut self.show_presets, l_pres);
-                        ui.checkbox(&mut self.show_watch, l_watch);
-                        ui.checkbox(&mut self.show_path_mapping, l_path);
+                        for (panel, name) in [
+                            (dock::Panel::Queue, self.t("Queue")),
+                            (dock::Panel::Encoding, self.t("Encoding")),
+                            (dock::Panel::Presets, self.t("Preset Browser")),
+                            (dock::Panel::Watch, self.t("Watch Folders")),
+                            (dock::Panel::PathMap, self.t("Path Mapping")),
+                        ] {
+                            let mut open = self.dock.is_open(panel);
+                            if ui.checkbox(&mut open, name).changed() {
+                                self.dock.set_open(panel, open);
+                            }
+                        }
+                        if ui
+                            .button("Reset Layout")
+                            .on_hover_text("Put every panel back where it started. To rearrange them, drag a panel by its tab.")
+                            .clicked()
+                        {
+                            self.dock.reset();
+                            ui.close_menu();
+                        }
                         ui.separator();
                         // Scalable GUI: the whole interface and its
                         // text grow/shrink together; the choice is
@@ -9365,7 +9508,12 @@ impl eframe::App for App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let code = if self.gui_lang.is_empty() { "en" } else { self.gui_lang.as_str() };
                         let (english, _native) = i18n::language_name(code);
-                        let label = format!("{} ({}) \u{25bc}", english, code);
+                        // Just the code when the window is narrow.
+                        let label = if ui.available_width() > 250.0 {
+                            format!("{} ({}) \u{25bc}", english, code)
+                        } else {
+                            format!("{code} \u{25bc}")
+                        };
                         ui.menu_button(
                             egui::RichText::new(label).size(12.5).color(pal.menubar_text),
                             |ui| {
@@ -9390,1103 +9538,8 @@ impl eframe::App for App {
             });
 
         // ============ main central area ============
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(pal.bg))
-            .show(ctx, |ui| {
-                let full = ui.available_rect_before_wrap();
-                let gap = 2.0;
-                // Resizable panels: the column split and the stacked
-                // splits below come from the splitter fractions (which
-                // start at the layout's original proportions and are
-                // moved by dragging the dividers between panels).
-                let left_w = full.width() * clamp_panel_frac(self.panel_left_frac, 0.25, 0.85);
-                let right_w = full.width() - left_w - gap;
-
-                let left_rect = Rect::from_min_size(full.min, Vec2::new(left_w, full.height()));
-                let right_rect = Rect::from_min_size(
-                    egui::pos2(full.min.x + left_w + gap, full.min.y),
-                    Vec2::new(right_w, full.height()),
-                );
-
-                // ---- left column split ----
-                let (queue_rect, encoding_rect) = match (self.show_queue, self.show_encoding) {
-                    (true, true) => {
-                        let h = full.height() * clamp_panel_frac(self.panel_queue_frac, 0.18, 0.85);
-                        (
-                            Rect::from_min_size(left_rect.min, Vec2::new(left_w, h)),
-                            Rect::from_min_size(
-                                egui::pos2(left_rect.min.x, left_rect.min.y + h + gap),
-                                Vec2::new(left_w, full.height() - h - gap),
-                            ),
-                        )
-                    }
-                    (true, false) => (left_rect, Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0))),
-                    (false, true) => (Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)), left_rect),
-                    (false, false) => (
-                        Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)),
-                        Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)),
-                    ),
-                };
-                // ---- right column split ----
-                let (preset_rect, watch_rect) = match (self.show_presets, self.show_watch) {
-                    (true, true) => {
-                        // Shorter Preset Browser when Path Mapping shares
-                        // the bottom-right corner with Watch Folders.
-                        let preset_frac = if self.show_path_mapping {
-                            clamp_panel_frac(self.panel_preset_frac_with_path, 0.25, 0.92)
-                        } else {
-                            clamp_panel_frac(self.panel_preset_frac, 0.25, 0.92)
-                        };
-                        let h = full.height() * preset_frac;
-                        (
-                            Rect::from_min_size(right_rect.min, Vec2::new(right_w, h)),
-                            Rect::from_min_size(
-                                egui::pos2(right_rect.min.x, right_rect.min.y + h + gap),
-                                Vec2::new(right_w, full.height() - h - gap),
-                            ),
-                        )
-                    }
-                    (true, false) => (right_rect, Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0))),
-                    (false, true) => (Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)), right_rect),
-                    (false, false) => (
-                        Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)),
-                        Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)),
-                    ),
-                };
-
-                // Bottom-right corner: Watch Folders on top, Path Mapping
-                // below it (when both are showing).
-                let (watch_rect, path_rect) = if self.show_watch && self.show_path_mapping {
-                    let wh = watch_rect.height() * clamp_panel_frac(self.panel_watch_frac, 0.22, 0.80);
-                    (
-                        Rect::from_min_size(watch_rect.min, Vec2::new(watch_rect.width(), wh)),
-                        Rect::from_min_size(
-                            egui::pos2(watch_rect.min.x, watch_rect.min.y + wh + gap),
-                            Vec2::new(watch_rect.width(), watch_rect.height() - wh - gap),
-                        ),
-                    )
-                } else {
-                    (watch_rect, Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(0.0, 0.0)))
-                };
-
-                // backgrounds + borders first
-                if self.show_queue {
-                    draw_panel_frame(ui, queue_rect, self.focused_panel == 0, &pal);
-                }
-                if self.show_encoding {
-                    draw_panel_frame(ui, encoding_rect, self.focused_panel == 1, &pal);
-                }
-                if self.show_presets {
-                    draw_panel_frame(ui, preset_rect, self.focused_panel == 2, &pal);
-                }
-                if self.show_watch {
-                    draw_panel_frame(ui, watch_rect, self.focused_panel == 3, &pal);
-                }
-                if self.show_watch && self.show_path_mapping {
-                    draw_panel_frame(ui, path_rect, self.focused_panel == 4, &pal);
-                }
-
-                // ================= QUEUE =================
-                if self.show_queue {
-                    if tab_strip(ui, queue_rect, self.t("Queue"), self.focused_panel == 0, &pal) {
-                        self.show_queue = false;
-                    }
-                    let content = Rect::from_min_max(
-                        egui::pos2(queue_rect.min.x + PANEL_PAD_X, queue_rect.min.y + PANEL_PAD_TOP),
-                        egui::pos2(queue_rect.max.x - PANEL_PAD_X, queue_rect.max.y - PANEL_PAD_BOTTOM),
-                    );
-                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
-                    // toolbar
-                    child.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 1.0);
-                        if toolbar_button(ui, "+", "Add Source", true, &pal).clicked() {
-                            self.dlg_source.clear();
-                            self.dlg_output.clear();
-                            self.dlg_error.clear();
-                            self.dlg_format = "H.264 (Legacy)".into();
-                            self.add_source_open = true;
-                        }
-                        if toolbar_button(ui, "···", "Add Source (menu)", true, &pal).clicked() {
-                            self.add_source_open = true;
-                        }
-                        if toolbar_button(ui, "−", "Remove from Queue", self.selected_job.is_some(), &pal).clicked() {
-                            self.remove_selected_job();
-                        }
-                        if toolbar_button(ui, "⧉", "Duplicate the selected source", self.selected_job.is_some(), &pal).clicked() {
-                            self.duplicate_selected_job();
-                        }
-                        // Labelled actions, as in the person's attached
-                        // picture: Duplicate, Browse, Search, Muxer and
-                        // Blu-ray all live right in this toolbar, with the
-                        // queue filter box after them. On a narrow window
-                        // they give way to the icon-only toolbar so the
-                        // GPU / Auto-Encode controls still fit.
-                        if content.width() > 760.0 {
-                            if toolbar_button(ui, self.t("Duplicate"), "Duplicate the selected source", self.selected_job.is_some(), &pal).clicked() {
-                                self.duplicate_selected_job();
-                            }
-                            if toolbar_button(ui, self.t("Browse Files..."), "Browse for files to encode", true, &pal).clicked() {
-                                self.open_browse(0);
-                            }
-                            if toolbar_button(ui, self.t("Search Files"), "Search for files to encode", true, &pal).clicked() {
-                                self.open_file_search();
-                            }
-                            if toolbar_button(ui, self.t("Muxer"), "Muxer (mux, split, join, demux)", true, &pal).clicked() {
-                                self.open_splitter();
-                            }
-                            if toolbar_button(ui, "Blu-ray", "Blu-ray Authoring", true, &pal).clicked() {
-                                self.bd.open = true;
-                            }
-                            let filter_w = (ui.available_width() - 340.0).clamp(56.0, 124.0);
-                            let filter_hint = self.t("Filter queue");
-                            ui.visuals_mut().extreme_bg_color = pal.tab_bg;
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.queue_filter)
-                                    .desired_width(filter_w)
-                                    .hint_text(filter_hint),
-                            );
-                        }
-                        // spacer to the right side
-                        let avail = ui.available_width();
-                        ui.add_space((avail - 335.0).max(4.0));
-                        // Graphics-card (GPU) encoding: the master
-                        // switch for jobs added from now on, applied
-                        // at once to everything already queued. The
-                        // chosen card family lives in Export Settings.
-                        let gpu_label = self.t("Use GPU");
-                        let gpu_resp = ui.checkbox(
-                            &mut self.gpu_enabled,
-                            egui::RichText::new(gpu_label)
-                                .size(11.0)
-                                .color(pal.text),
-                        );
-                        if gpu_resp.clicked() {
-                            let on = self.gpu_enabled;
-                            let engine = self.gpu_engine.clone();
-                            for queued in &mut self.jobs {
-                                queued.use_gpu = on;
-                                queued.gpu_engine = engine.clone();
-                            }
-                        }
-                        gpu_resp.on_hover_text(self.gpu_status_line());
-                        let auto_label = self.t("Auto-Encode Watch Folders");
-                        ui.checkbox(&mut self.auto_encode, egui::RichText::new(auto_label).size(11.0).color(pal.text));
-                        let stop_enabled = self.is_encoding();
-                        let stop_btn = egui::Button::new(egui::RichText::new("■").size(10.0).color(if stop_enabled {
-                            if pal.dark { Color32::from_rgb(0xe0, 0x6a, 0x5a) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) }
-                        } else {
-                            pal.muted
-                        }))
-                        .fill(pal.button_bg)
-                        .stroke(Stroke::new(1.0, pal.border));
-                        if ui.add_enabled(stop_enabled, stop_btn).on_hover_text("Stop Encoding").clicked() {
-                            self.stop_encoding();
-                        }
-                        let start_enabled = !self.is_encoding() && self.jobs.iter().any(|j| j.status == "Ready");
-                        let start_btn = egui::Button::new(egui::RichText::new("▶").size(11.0).color(if start_enabled {
-                            Color32::WHITE
-                        } else {
-                            pal.muted
-                        }))
-                        .fill(if start_enabled {
-                            pal.green
-                        } else {
-                            pal.button_bg
-                        })
-                        .stroke(Stroke::new(1.0, pal.border));
-                        if ui.add_enabled(start_enabled, start_btn).on_hover_text("Start Queue").clicked() {
-                            self.start_queue();
-                        }
-                    });
-
-                    // table header
-                    let header_rect = Rect::from_min_size(content.min + Vec2::new(0.0, 24.0), Vec2::new(content.width(), 19.0));
-                    table_header(
-                        ui,
-                        header_rect,
-                        &[(self.t("Format"), 0.005), (self.t("Preset"), 0.115), (self.t("Output File"), 0.39), (self.t("Status"), 0.775)],
-                        &pal,
-                    );
-
-                    // rows
-                    let rows_rect = Rect::from_min_max(
-                        egui::pos2(content.min.x, header_rect.max.y + 1.0),
-                        egui::pos2(content.max.x, content.max.y),
-                    );
-                    let mut rows_ui = ui.child_ui(rows_rect, egui::Layout::top_down(egui::Align::LEFT));
-                    let w = rows_rect.width();
-                    let queue_query = self.queue_filter.trim().to_lowercase();
-                    let jobs_snapshot: Vec<(usize, Job)> = self
-                        .jobs
-                        .iter()
-                        .cloned()
-                        .enumerate()
-                        .filter(|(_, j)| {
-                            queue_query.is_empty()
-                                || j.source.to_lowercase().contains(&queue_query)
-                                || j.output.to_lowercase().contains(&queue_query)
-                                || j.format.to_lowercase().contains(&queue_query)
-                                || j.preset.to_lowercase().contains(&queue_query)
-                                || j.status.to_lowercase().contains(&queue_query)
-                        })
-                        .collect();
-                    let queue_filtered = !queue_query.is_empty();
-                    let mut clicked_job: Option<usize> = None;
-                    let mut settings_for: Option<usize> = None;
-                    let mut focus_queue = false;
-                    egui::ScrollArea::vertical()
-                        .id_source("queue_scroll")
-                        .auto_shrink([false, false])
-                        .show(&mut rows_ui, |ui| {
-                            if jobs_snapshot.is_empty() {
-                                ui.add_space(18.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_space((w - 380.0).max(0.0) / 2.0);
-                                    ui.label(
-                                        egui::RichText::new(if queue_filtered {
-                                            self.t("No queued files match your filter.")
-                                        } else {
-                                            self.t("Queue is empty. Click + to add a source, drag a file here, or click Search Files.")
-                                        })
-                                            .size(11.5)
-                                            .color(pal.muted),
-                                    );
-                                });
-                            }
-                            for (idx, job) in &jobs_snapshot {
-                                let idx = *idx;
-                                let row_h = 19.0;
-                                let (rect1, resp1) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
-                                let painter = ui.painter().clone();
-                                if Some(idx) == self.selected_job {
-                                    painter.rect_filled(
-                                        Rect::from_min_size(rect1.min, Vec2::new(w, row_h)),
-                                        0.0,
-                                        pal.selected_bg,
-                                    );
-                                }
-                                draw_disclosure(&painter, egui::pos2(rect1.min.x + 10.0, rect1.min.y + row_h / 2.0), true, pal.muted);
-                                // help "?" badge
-                                let badge_c = egui::pos2(rect1.min.x + 30.0, rect1.min.y + row_h / 2.0);
-                                painter.circle_stroke(badge_c, 7.0, Stroke::new(1.0, pal.muted));
-                                painter.text(badge_c, Align2::CENTER_CENTER, "?", FontId::proportional(10.0), pal.text);
-                                paint_text(
-                                    &painter,
-                                    egui::pos2(rect1.min.x + 44.0, rect1.min.y + row_h / 2.0),
-                                    &file_name(&job.source),
-                                    11.5,
-                                    pal.text,
-                                );
-                                if resp1.clicked() {
-                                    clicked_job = Some(idx);
-                                    focus_queue = true;
-                                }
-                                if resp1.double_clicked() {
-                                    settings_for = Some(idx);
-                                }
-
-                                let (rect2, resp2) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
-                                let painter2 = ui.painter().clone();
-                                if Some(idx) == self.selected_job {
-                                    painter2.rect_filled(
-                                        Rect::from_min_size(rect2.min, Vec2::new(w, row_h)),
-                                        0.0,
-                                        pal.selected_bg,
-                                    );
-                                }
-                                let mid_y = rect2.min.y + row_h / 2.0;
-                                let fmt_x = rect2.min.x + 38.0;
-                                draw_disclosure(&painter2, egui::pos2(rect2.min.x + 8.0, mid_y), true, pal.muted);
-                                let preset_x = rect2.min.x + w * 0.115 + 4.0;
-                                let out_x = rect2.min.x + w * 0.39 + 4.0;
-                                // Selection arrows sit at the right-hand
-                                // side of their column, clear of the words:
-                                // the format/preset text is shortened to
-                                // fit before its arrow, never underneath it
-                                // (or underneath the next column's words).
-                                // About 5.4 px per character at 11px.
-                                let fmt_chars = (((preset_x - 18.0) - fmt_x) / 5.4).floor().max(4.0) as usize;
-                                let fmt_shown = short_text(&job.format, fmt_chars);
-                                let fmt_rect = Rect::from_min_size(egui::pos2(fmt_x, rect2.min.y + 2.0), Vec2::new((preset_x - fmt_x).max(20.0), 15.0));
-                                paint_text(&painter2, egui::pos2(fmt_x, mid_y), &fmt_shown, 11.0, pal.link);
-                                draw_disclosure(&painter2, egui::pos2(preset_x - 9.0, mid_y), true, pal.link);
-                                let preset_chars = (((out_x - 18.0) - preset_x) / 5.4).floor().max(4.0) as usize;
-                                let preset_shown = short_text(&job.preset, preset_chars);
-                                let preset_rect = Rect::from_min_size(egui::pos2(preset_x, rect2.min.y + 2.0), Vec2::new((out_x - preset_x).max(20.0), 15.0));
-                                paint_text(&painter2, egui::pos2(preset_x, mid_y), &preset_shown, 11.0, pal.link);
-                                draw_disclosure(&painter2, egui::pos2(out_x - 9.0, mid_y), true, pal.link);
-                                let out_rect = Rect::from_min_size(egui::pos2(out_x, rect2.min.y + 2.0), Vec2::new(w * 0.37, 15.0));
-                                paint_text(&painter2, egui::pos2(out_x, mid_y), &job.output, 11.0, pal.link);
-                                let status_x = rect2.min.x + w * 0.775 + 4.0;
-                                paint_text(&painter2, egui::pos2(status_x, mid_y), &i18n::translate_name(&self.gui_lang, &job.status), 11.0, pal.muted);
-                                // underline for the link-like cells
-                                let ul = Stroke::new(1.0, pal.link);
-                                painter2.line_segment([egui::pos2(preset_x, rect2.min.y + 15.0), egui::pos2(preset_x + preset_shown.len() as f32 * 5.35, rect2.min.y + 15.0)], ul);
-                                painter2.line_segment([egui::pos2(out_x, rect2.min.y + 15.0), egui::pos2(out_x + job.output.len() as f32 * 5.35, rect2.min.y + 15.0)], ul);
-                                if resp2.clicked() {
-                                    clicked_job = Some(idx);
-                                    focus_queue = true;
-                                }
-                                let fmt_resp = ui.interact(fmt_rect, ui.id().with(("fmt", idx)), Sense::click());
-                                let preset_resp = ui.interact(preset_rect, ui.id().with(("preset", idx)), Sense::click());
-                                let out_resp = ui.interact(out_rect, ui.id().with(("out", idx)), Sense::click());
-                                if fmt_resp.clicked() || preset_resp.clicked() || out_resp.clicked() {
-                                    clicked_job = Some(idx);
-                                    settings_for = Some(idx);
-                                }
-                                let _ = resp2;
-                            }
-                        });
-                    if let Some(idx) = clicked_job {
-                        self.selected_job = Some(idx);
-                    }
-                    if focus_queue {
-                        self.focused_panel = 0;
-                    }
-                    if let Some(idx) = settings_for {
-                        self.open_settings_for(idx);
-                    }
-                }
-
-                // ================= ENCODING =================
-                if self.show_encoding {
-                    if tab_strip(ui, encoding_rect, self.t("Encoding"), self.focused_panel == 1, &pal) {
-                        self.show_encoding = false;
-                    }
-                    let content = Rect::from_min_max(
-                        egui::pos2(encoding_rect.min.x + 6.0, encoding_rect.min.y + PANEL_PAD_TOP + 2.0),
-                        egui::pos2(encoding_rect.max.x - 6.0, encoding_rect.max.y - 6.0),
-                    );
-                    self.update_preview(ctx);
-                    // While encoding, a live picture of the video sits on
-                    // the right of the panel (16:9 box, caption and a
-                    // button for the larger preview window underneath).
-                    let pv_w = if self.current.is_some() {
-                        (content.width() * 0.4)
-                            .min(440.0)
-                            .min((content.height() - 34.0).max(0.0) * 16.0 / 9.0)
-                    } else {
-                        0.0
-                    };
-                    let info_rect = if pv_w >= 120.0 {
-                        let pv_rect = Rect::from_min_size(
-                            egui::pos2(content.max.x - pv_w, content.min.y + 4.0),
-                            Vec2::new(pv_w, pv_w * 9.0 / 16.0),
-                        );
-                        draw_encode_preview(ui.painter(), pv_rect, &self.preview, self.progress, self.simulated, &pal);
-                        let caption_rect = Rect::from_min_size(
-                            egui::pos2(pv_rect.min.x, pv_rect.max.y + 4.0),
-                            Vec2::new(pv_w, 22.0),
-                        );
-                        let mut cap = ui.child_ui(caption_rect, egui::Layout::left_to_right(egui::Align::Center));
-                        cap.label(
-                            egui::RichText::new(preview_caption(&self.preview, self.progress))
-                                .size(11.0)
-                                .color(pal.muted),
-                        );
-                        cap.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let label = if self.preview.window_open { "Hide larger preview" } else { "Larger preview" };
-                            if small_button(ui, label, "Show the encoding preview in its own, bigger window", &pal).clicked() {
-                                self.preview.window_open = !self.preview.window_open;
-                            }
-                        });
-                        Rect::from_min_max(content.min, egui::pos2(content.max.x - pv_w - 14.0, content.max.y))
-                    } else {
-                        content
-                    };
-                    let mut child = ui.child_ui(info_rect, egui::Layout::top_down(egui::Align::LEFT));
-                    if let Some(idx) = self.current {
-                        if let Some(job) = self.jobs.get(idx).cloned() {
-                            child.label(egui::RichText::new(file_name(&job.source)).strong().color(pal.text));
-                            child.label(
-                                egui::RichText::new(format!(
-                                    "{}  •  {}  •  {}x{}  •  {}/s  •  {} {}",
-                                    job.format, job.preset, job.width, job.height, job.bitrate_kbps, job.audio_codec, job.audio_channels
-                                ))
-                                .size(11.0)
-                                .color(pal.muted),
-                            );
-                            child.add_space(6.0);
-                            // progress bar
-                            let bar_w = info_rect.width().min(560.0);
-                            let (bar_rect, _) = child.allocate_exact_size(Vec2::new(bar_w, 16.0), Sense::hover());
-                            let painter = child.painter().clone();
-                            painter.rect_filled(bar_rect, 2.0, if pal.dark { translucent(darkened_blue(Color32::from_rgb(0x00, 0x1a, 0x34))) } else { translucent(Color32::from_rgb(0xff, 0xff, 0xff)) });
-                            painter.rect_stroke(bar_rect, 2.0, Stroke::new(1.0, pal.border));
-                            let filled_w = bar_w * self.progress.clamp(0.0, 1.0);
-                            if filled_w > 2.0 {
-                                painter.rect_filled(
-                                    Rect::from_min_size(bar_rect.min + Vec2::new(1.0, 1.0), Vec2::new(filled_w - 2.0, 14.0)),
-                                    2.0,
-                                    pal.green,
-                                );
-                            }
-                            let pct = (self.progress * 100.0) as u32;
-                            // If ffmpeg has not reported a position
-                            // yet (its length is still unknown), say
-                            // so instead of showing a stuck-looking
-                            // 0% - the elapsed clock below is moving.
-                            let pct_text = if self.paused {
-                                format!("{}%  (Paused)", pct)
-                            } else if !self.simulated && self.progress <= 0.001 && self.elapsed > 2.0 {
-                                "Working... (no percentage yet)".to_string()
-                            } else {
-                                format!("{}%", pct)
-                            };
-                            child.label(
-                                egui::RichText::new(pct_text)
-                                .size(11.5)
-                                .color(pal.text),
-                            );
-                            child.add_space(2.0);
-                            let (elapsed_s, remaining_s) = if self.progress > 0.001 {
-                                let total = self.elapsed / self.progress.max(0.001);
-                                (self.elapsed, (total - self.elapsed).max(0.0))
-                            } else {
-                                (self.elapsed, 0.0)
-                            };
-                            child.horizontal(|ui| {
-                                ui.label(egui::RichText::new(format!("Elapsed: {}", fmt_time(elapsed_s))).size(11.0).color(pal.muted));
-                                ui.add_space(18.0);
-                                ui.label(egui::RichText::new(if self.progress > 0.001 {
-                                    format!("Remaining: {}", fmt_time(remaining_s))
-                                } else {
-                                    "Remaining: --".to_string()
-                                }).size(11.0).color(pal.muted));
-                                ui.add_space(18.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Output: {}",
-                                        file_name(&job.output)
-                                    ))
-                                    .size(11.0)
-                                    .color(pal.muted),
-                                );
-                            });
-                            if !self.encode_note.is_empty() {
-                                child.add_space(2.0);
-                                child.label(
-                                    egui::RichText::new(self.encode_note.clone())
-                                        .size(10.5)
-                                        .color(pal.muted),
-                                );
-                            }
-                            if !self.ffmpeg_available || self.simulated {
-                                child.add_space(2.0);
-                                child.label(
-                                    egui::RichText::new("Preview mode: install ffmpeg to convert files for real.")
-                                        .size(10.5)
-                                        .color(pal.muted),
-                                );
-                                if !self.ffmpeg_available {
-                                    child.horizontal(|ui| {
-                                        if small_button(ui, "Install FFmpeg...", "Open the FFmpeg installer (Help menu)", &pal).clicked() {
-                                            self.ffmpeg_install_open = true;
-                                            self.ffmpeg_install_status.clear();
-                                        }
-                                    });
-                                }
-                            }
-                            child.add_space(8.0);
-                            child.horizontal(|ui| {
-                                if small_button(ui, if self.paused { "Resume" } else { "Pause" }, "Pause or resume encoding", &pal).clicked() {
-                                    self.toggle_pause();
-                                }
-                                if small_button(ui, "Stop", "Stop encoding this job", &pal).clicked() {
-                                    self.stop_encoding();
-                                }
-                            });
-                            ctx.request_repaint_after(Duration::from_millis(80));
-                        }
-                    } else {
-                        // pill in the upper-middle of the panel, like the original
-                        let center = egui::pos2(
-                            content.center().x,
-                            content.min.y + content.height() * 0.17,
-                        );
-                        pill_text(ui, center, self.t("Not currently encoding."), &pal);
-                        // Under the pill, whether this PC can encode
-                        // on its graphics card right now.
-                        let gpu_line = self.gpu_status_line();
-                        ui.painter().text(
-                            egui::pos2(center.x, center.y + 26.0),
-                            Align2::CENTER_CENTER,
-                            gpu_line,
-                            FontId::proportional(11.0),
-                            pal.muted,
-                        );
-                    }
-                }
-
-                // ============ ENCODING PREVIEW (larger window) ============
-                if self.preview.window_open {
-                    let mut open = true;
-                    let encoding = self.current.is_some();
-                    let title_file = self
-                        .current
-                        .and_then(|i| self.jobs.get(i))
-                        .map(|j| file_name(&j.source))
-                        .unwrap_or_default();
-                    egui::Window::new("Encoding Preview")
-                        .open(&mut open)
-                        .resizable(true)
-                        .default_size([680.0, 420.0])
-                        .min_width(320.0)
-                        .show(ctx, |ui| {
-                            if encoding {
-                                ui.label(egui::RichText::new(title_file).strong().color(pal.text));
-                                let w = ui.available_width().max(200.0);
-                                let h = (ui.available_height() - 24.0).max(90.0).min(w * 9.0 / 16.0);
-                                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-                                draw_encode_preview(ui.painter(), rect, &self.preview, self.progress, self.simulated, &pal);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}   -   encoded {}%",
-                                        preview_caption(&self.preview, self.progress),
-                                        (self.progress * 100.0) as u32
-                                    ))
-                                    .size(11.0)
-                                    .color(pal.muted),
-                                );
-                            } else {
-                                ui.label(egui::RichText::new("Not currently encoding.").color(pal.muted));
-                            }
-                        });
-                    if !open {
-                        self.preview.window_open = false;
-                    }
-                }
-
-                // ================= PRESET BROWSER =================
-                if self.show_presets {
-                    if tab_strip(ui, preset_rect, self.t("Preset Browser"), self.focused_panel == 2, &pal) {
-                        self.show_presets = false;
-                    }
-                    let content = Rect::from_min_max(
-                        egui::pos2(preset_rect.min.x + PANEL_PAD_X, preset_rect.min.y + PANEL_PAD_TOP),
-                        egui::pos2(preset_rect.max.x - PANEL_PAD_X, preset_rect.max.y - PANEL_PAD_BOTTOM),
-                    );
-                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
-                    // toolbar
-                    child.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 1.0);
-                        if toolbar_button(ui, "+", "Add Custom Preset", true, &pal).clicked() {
-                            self.add_custom_preset();
-                        }
-                        let can_remove = self
-                            .selected_preset
-                            .and_then(|i| self.preset_rows.get(i))
-                            .map(|r| r.user_owned)
-                            .unwrap_or(false);
-                        if toolbar_button(ui, "−", "Remove Preset", can_remove, &pal).clicked() {
-                            self.remove_selected_preset();
-                        }
-                        if toolbar_button(ui, self.t("Duplicate"), "Duplicate the selected preset", self.selected_preset.is_some(), &pal).clicked() {
-                            self.add_custom_preset();
-                        }
-                        if toolbar_button(ui, self.t("Import"), "Import Preset", true, &pal).clicked() {
-                            // no file picker: importing selects the first user area; kept as a visible affordance
-                            self.focused_panel = 2;
-                        }
-                        // search box
-                        let avail = ui.available_width();
-                        let search_w = (avail - 130.0).clamp(70.0, 260.0);
-                        ui.add_space((avail - search_w - 105.0).max(0.0));
-                        ui.visuals_mut().extreme_bg_color = pal.panel_bright;
-                        let preset_hint = self.t("Search presets");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.preset_search)
-                                .desired_width(search_w)
-                                .hint_text(preset_hint),
-                        )
-                        .on_hover_text(self.t("Search presets"));
-                        let can_apply = self
-                            .selected_preset
-                            .and_then(|i| self.preset_rows.get(i))
-                            .map(|r| !r.format.is_empty())
-                            .unwrap_or(false)
-                            && self.selected_job.is_some();
-                        let resp = ui.add_enabled(
-                            can_apply,
-                            egui::Button::new(egui::RichText::new(self.t("Apply Preset")).size(11.0).color(if can_apply { pal.text } else { pal.muted }))
-                                .fill(pal.button_bg)
-                                .stroke(Stroke::new(1.0, pal.border)),
-                        );
-                        if resp.clicked() {
-                            if let Some(p) = self.selected_preset {
-                                self.apply_preset_to_selected_job(p);
-                            }
-                        }
-                    });
-
-                    let pw = content.width();
-                    let header_rect = Rect::from_min_size(content.min + Vec2::new(0.0, 24.0), Vec2::new(pw, 19.0));
-                    table_header(
-                        ui,
-                        header_rect,
-                        &[(self.t("Preset Name"), 0.01), (self.t("Format"), 0.50), (self.t("Frame Size"), 0.675), (self.t("Frame Rate"), 0.80)],
-                        &pal,
-                    );
-                    // sort arrow over the header (decorative, like original)
-                    {
-                        let c = egui::pos2(header_rect.min.x + pw * 0.475, header_rect.center().y);
-                        ui.painter().add(egui::Shape::convex_polygon(
-                            vec![
-                                egui::pos2(c.x - 4.0, c.y + 2.5),
-                                egui::pos2(c.x + 4.0, c.y + 2.5),
-                                egui::pos2(c.x, c.y - 2.5),
-                            ],
-                            pal.muted,
-                            Stroke::NONE,
-                        ));
-                    }
-
-                    let rows_rect = Rect::from_min_max(
-                        egui::pos2(content.min.x, header_rect.max.y + 1.0),
-                        egui::pos2(content.max.x, content.max.y - 2.0),
-                    );
-                    let mut rows_ui = ui.child_ui(rows_rect, egui::Layout::top_down(egui::Align::LEFT));
-                    let searching = !self.preset_search.trim().is_empty();
-                    let query = self.preset_search.trim().to_lowercase();
-                    let rows_snapshot = self.preset_rows.clone();
-                    let mut toggle_idx: Option<usize> = None;
-                    let mut select_idx: Option<usize> = None;
-                    let mut apply_idx: Option<usize> = None;
-                    let mut skip_below: Option<u8> = None;
-                    egui::ScrollArea::vertical()
-                        .id_source("preset_scroll")
-                        .auto_shrink([false, false])
-                        .show(&mut rows_ui, |ui| {
-                            for (idx, row) in rows_snapshot.iter().enumerate() {
-                                if searching {
-                                    if row.kind == RowKind::Group
-                                        || !row.name.to_lowercase().contains(&query)
-                                    {
-                                        continue;
-                                    }
-                                } else if let Some(depth) = skip_below {
-                                    if row.level > depth {
-                                        continue;
-                                    } else {
-                                        skip_below = None;
-                                    }
-                                }
-                                let row_h = 20.5;
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(pw, row_h), Sense::click());
-                                let painter = ui.painter().clone();
-                                let selected = Some(idx) == self.selected_preset;
-                                if selected {
-                                    painter.rect_filled(
-                                        Rect::from_min_size(rect.min, Vec2::new(pw, row_h)),
-                                        0.0,
-                                        pal.selected_bg,
-                                    );
-                                }
-                                // row separator
-                                painter.line_segment(
-                                    [egui::pos2(rect.min.x, rect.max.y - 0.5), egui::pos2(rect.max.x, rect.max.y - 0.5)],
-                                    Stroke::new(1.0, pal.faint_line),
-                                );
-                                let indent = 6.0 + row.level as f32 * 16.0;
-                                let mid_y = rect.min.y + row_h / 2.0;
-                                if row.kind == RowKind::Group {
-                                    draw_disclosure(
-                                        &painter,
-                                        egui::pos2(rect.min.x + indent + 5.0, mid_y),
-                                        row.expanded,
-                                        pal.muted,
-                                    );
-                                }
-                                let label_color = if row.kind == RowKind::Group && row.level == 0 {
-                                    pal.text
-                                } else if row.kind == RowKind::Preset || row.kind == RowKind::Leaf {
-                                    pal.text
-                                } else {
-                                    pal.text
-                                };
-                                // small category chip for first-level groups (like the original's icons)
-                                let label_x = if row.kind == RowKind::Group && row.level >= 1 {
-                                    let chip = Rect::from_center_size(
-                                        egui::pos2(rect.min.x + indent + 17.0, mid_y),
-                                        Vec2::new(11.0, 11.0),
-                                    );
-                                    // Small coloured category chip, like
-                                    // the little group icons in the
-                                    // person's blue picture.
-                                    let chip_color = match row.name.as_str() {
-                                        "Audio Only" => Color32::from_rgb(0x8a, 0xa5, 0xb8),
-                                        "Dolby Atmos" => Color32::from_rgb(0xe8, 0xb9, 0x3c),
-                                        "Broadcast" => Color32::from_rgb(0xc1, 0x9a, 0x5b),
-                                        "Camera" => Color32::from_rgb(0x7f, 0xb0, 0x69),
-                                        "MTS & AVCHD" => Color32::from_rgb(0x8a, 0x9b, 0xa8),
-                                        "Devices" => Color32::from_rgb(0xa7, 0x8b, 0xba),
-                                        "DVD & Blu-ray" => Color32::from_rgb(0xd9, 0x7b, 0x5f),
-                                        "Image Sequence" => Color32::from_rgb(0x7f, 0xb3, 0xd5),
-                                        "Web Video" => Color32::from_rgb(0x3e, 0xc6, 0xa7),
-                                        "Flash" => Color32::from_rgb(0xd6, 0x5f, 0x5f),
-                                        _ => Color32::from_rgb(0x9a, 0xa3, 0xab),
-                                    };
-                                    painter.rect_filled(chip, 2.0, chip_color);
-                                    rect.min.x + indent + 33.0
-                                } else {
-                                    rect.min.x + indent + 14.0
-                                };
-                                paint_text(
-                                    &painter,
-                                    egui::pos2(label_x, mid_y),
-                                    &i18n::translate_name(&self.gui_lang, &row.name),
-                                    11.0,
-                                    label_color,
-                                );
-                                if row.kind == RowKind::Preset && !row.format.is_empty() {
-                                    paint_text(&painter, egui::pos2(rect.min.x + pw * 0.50 + 4.0, mid_y), &row.format, 11.0, pal.muted);
-                                }
-                                if !row.frame_size.is_empty() {
-                                    paint_text(&painter, egui::pos2(rect.min.x + pw * 0.675 + 4.0, mid_y), &row.frame_size, 11.0, pal.muted);
-                                }
-                                if !row.frame_rate.is_empty() {
-                                    paint_text(&painter, egui::pos2(rect.min.x + pw * 0.80 + 4.0, mid_y), &row.frame_rate, 11.0, pal.muted);
-                                }
-                                if !row.bitrate.is_empty() {
-                                    paint_text(&painter, egui::pos2(rect.min.x + pw * 0.915 + 4.0, mid_y), &row.bitrate, 11.0, pal.muted);
-                                }
-                                if resp.clicked() {
-                                    if row.kind == RowKind::Group {
-                                        toggle_idx = Some(idx);
-                                    } else {
-                                        select_idx = Some(idx);
-                                    }
-                                }
-                                if resp.double_clicked() && row.kind != RowKind::Group {
-                                    select_idx = Some(idx);
-                                    apply_idx = Some(idx);
-                                }
-                                if row.kind == RowKind::Group && !row.expanded && !searching {
-                                    skip_below = Some(row.level);
-                                }
-                            }
-                            if searching && self.selected_preset.is_none() {
-                                ui.add_space(6.0);
-                                ui.label(egui::RichText::new("No presets match your search.").size(11.0).color(pal.muted));
-                            }
-                        });
-                    if let Some(idx) = toggle_idx {
-                        if !searching {
-                            self.preset_rows[idx].expanded = !self.preset_rows[idx].expanded;
-                        }
-                        self.selected_preset = Some(idx);
-                        self.focused_panel = 2;
-                    }
-                    if let Some(idx) = select_idx {
-                        self.selected_preset = Some(idx);
-                        self.focused_panel = 2;
-                    }
-                    if let Some(idx) = apply_idx {
-                        self.apply_preset_to_selected_job(idx);
-                    }
-                    let _ = skip_below;
-                }
-
-                // ================= WATCH FOLDERS =================
-                if self.show_watch {
-                    if tab_strip(ui, watch_rect, self.t("Watch Folders"), self.focused_panel == 3, &pal) {
-                        self.show_watch = false;
-                    }
-                    let content = Rect::from_min_max(
-                        egui::pos2(watch_rect.min.x + PANEL_PAD_X, watch_rect.min.y + PANEL_PAD_TOP),
-                        egui::pos2(watch_rect.max.x - PANEL_PAD_X, watch_rect.max.y - PANEL_PAD_BOTTOM),
-                    );
-                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
-                    child.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(2.0, 1.0);
-                        if toolbar_button(ui, "+", "Add Folder", true, &pal).clicked() {
-                            self.wf_path.clear();
-                            self.wf_output.clear();
-                            self.wf_error.clear();
-                            self.wf_format = "H.264 (Legacy)".into();
-                            self.wf_preset = "Custom".into();
-                            self.add_folder_open = true;
-                        }
-                        if toolbar_button(ui, "···", "Add Folder (menu)", true, &pal).clicked() {
-                            self.add_folder_open = true;
-                        }
-                        if toolbar_button(ui, "−", "Remove Watch Folder", self.selected_watch.is_some(), &pal).clicked() {
-                            if let Some(i) = self.selected_watch.take() {
-                                if i < self.watch_folders.len() {
-                                    self.watch_folders.remove(i);
-                                }
-                                self.selected_watch = None;
-                            }
-                        }
-                    });
-
-                    let ww = content.width();
-                    let header_rect = Rect::from_min_size(content.min + Vec2::new(0.0, 24.0), Vec2::new(ww, 19.0));
-                    table_header(ui, header_rect, &[(self.t("Format"), 0.005), (self.t("Preset"), 0.185), (self.t("Output Folder"), 0.55)], &pal);
-
-                    let rows_rect = Rect::from_min_max(
-                        egui::pos2(content.min.x, header_rect.max.y + 1.0),
-                        egui::pos2(content.max.x, content.max.y - 2.0),
-                    );
-                    if self.watch_folders.is_empty() {
-                        // Sit just under the header when Path Mapping shares
-                        // the corner, so the pill is not covered by it.
-                        let pill_dy = if self.show_path_mapping { 15.0 } else { 34.0 };
-                        let center = egui::pos2(rows_rect.center().x, rows_rect.min.y + pill_dy);
-                        pill_text(
-                            ui,
-                            center,
-                            self.t("To add a Watch Folder, drag a folder here or click the Add Folder button."),
-                            &pal,
-                        );
-                        // make the pill clickable
-                        let pill_rect = Rect::from_center_size(center, Vec2::new(430.0, 24.0));
-                        if ui
-                            .interact(pill_rect, ui.id().with("watch_pill"), Sense::click())
-                            .clicked()
-                        {
-                            self.wf_path.clear();
-                            self.wf_output.clear();
-                            self.wf_error.clear();
-                            self.add_folder_open = true;
-                        }
-                    } else {
-                        let mut rows_ui = ui.child_ui(rows_rect, egui::Layout::top_down(egui::Align::LEFT));
-                        let folders = self.watch_folders.clone();
-                        let mut clicked: Option<usize> = None;
-                        egui::ScrollArea::vertical()
-                            .id_source("watch_scroll")
-                            .auto_shrink([false, false])
-                            .show(&mut rows_ui, |ui| {
-                                for (i, wf) in folders.iter().enumerate() {
-                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ww, 19.0), Sense::click());
-                                    let painter = ui.painter().clone();
-                                    if Some(i) == self.selected_watch {
-                                        painter.rect_filled(rect, 0.0, pal.selected_bg);
-                                    }
-                                    let mid_y = rect.center().y;
-                                    paint_text(&painter, egui::pos2(rect.min.x + 8.0, mid_y), &wf.format, 11.0, pal.text);
-                                    paint_text(&painter, egui::pos2(rect.min.x + ww * 0.185 + 4.0, mid_y), &wf.preset, 11.0, pal.text);
-                                    paint_text(&painter, egui::pos2(rect.min.x + ww * 0.55 + 4.0, mid_y), &wf.output_folder, 11.0, pal.link);
-                                    if resp.clicked() {
-                                        clicked = Some(i);
-                                    }
-                                    if resp.double_clicked() {
-                                        clicked = Some(i);
-                                        self.selected_watch = Some(i);
-                                        self.add_folder_open = true;
-                                    }
-                                }
-                            });
-                        if let Some(i) = clicked {
-                            self.selected_watch = Some(i);
-                            self.focused_panel = 3;
-                        }
-                    }
-                }
-
-                // ================= PATH MAPPING =================
-                if self.show_watch && self.show_path_mapping {
-                    if ui
-                        .interact(path_rect, ui.id().with("path_panel"), Sense::click())
-                        .clicked()
-                    {
-                        self.focused_panel = 4;
-                    }
-                    let path_title = format!("{} ({})", self.t("Path Mapping"), self.path_mappings.len());
-                    if tab_strip(ui, path_rect, &path_title, self.focused_panel == 4, &pal) {
-                        self.show_path_mapping = false;
-                    }
-                    let content = Rect::from_min_max(
-                        egui::pos2(path_rect.min.x + PANEL_PAD_X, path_rect.min.y + PANEL_PAD_TOP),
-                        egui::pos2(path_rect.max.x - 4.0, path_rect.max.y - PANEL_PAD_BOTTOM),
-                    );
-                    let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
-                    let rules_snapshot = self.path_mappings.clone();
-                    let mut toggle_rule: Option<(usize, bool)> = None;
-                    let mut remove_rule: Option<usize> = None;
-                    let mut add_rule_clicked = false;
-                    if rules_snapshot.is_empty() {
-                        child.label(
-                            egui::RichText::new("No rules yet. Add one below: files and outputs starting with From go to To instead.")
-                                .size(10.5)
-                                .color(pal.muted),
-                        );
-                    }
-                    for (i, rule) in rules_snapshot.iter().enumerate() {
-                        child.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 1.0);
-                            let mut enabled = rule.enabled;
-                            if ui.checkbox(&mut enabled, "").changed() {
-                                toggle_rule = Some((i, enabled));
-                            }
-                            let col = if enabled { pal.link } else { pal.muted };
-                            ui.label(egui::RichText::new(&rule.from).size(11.0).color(col));
-                            ui.label(egui::RichText::new("->").size(11.0).color(pal.muted));
-                            ui.label(egui::RichText::new(&rule.to).size(11.0).color(col));
-                            ui.label(egui::RichText::new(&rule.scope).size(10.0).color(pal.muted));
-                            if ui.small_button("x").on_hover_text("Remove this path mapping").clicked() {
-                                remove_rule = Some(i);
-                            }
-                        });
-                    }
-                    child.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 1.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.path_from_input)
-                                .desired_width(140.0)
-                                .hint_text("From folder (old path)"),
-                        );
-                        ui.label(egui::RichText::new("->").size(11.0).color(pal.muted));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.path_to_input)
-                                .desired_width(140.0)
-                                .hint_text("To folder (new path)"),
-                        );
-                        let cur_scope = self.path_scope_input.clone();
-                        // Wide enough that the arrow sits at the right
-                        // edge, clear of the words.
-                        egui::ComboBox::from_id_source("path_scope")
-                            .selected_text(cur_scope)
-                            .width(165.0)
-                            .show_ui(ui, |ui| {
-                                for s in PATH_SCOPES {
-                                    ui.selectable_value(&mut self.path_scope_input, s.to_string(), s);
-                                }
-                            });
-                        if ui.small_button("Add").on_hover_text("Add this path mapping").clicked() {
-                            add_rule_clicked = true;
-                        }
-                    });
-                    if !self.path_error.is_empty() {
-                        child.label(
-                            egui::RichText::new(&self.path_error)
-                                .size(10.5)
-                                .color(if pal.dark { Color32::from_rgb(0xff, 0x9a, 0x8a) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) }),
-                        );
-                    } else {
-                        child.label(
-                            egui::RichText::new("Longest matching folder wins. Example: D:\\bbctomb -> D:\\Videos relinks moved files.")
-                                .size(10.0)
-                                .color(pal.muted),
-                        );
-                    }
-                    if let Some((i, en)) = toggle_rule {
-                        if let Some(r) = self.path_mappings.get_mut(i) {
-                            r.enabled = en;
-                        }
-                    }
-                    if let Some(i) = remove_rule {
-                        if i < self.path_mappings.len() {
-                            self.path_mappings.remove(i);
-                        }
-                    }
-                    if add_rule_clicked {
-                        let from = self.path_from_input.trim().to_string();
-                        let to = self.path_to_input.trim().to_string();
-                        if from.is_empty() || to.is_empty() {
-                            self.path_error = "Type a From folder and a To folder first.".into();
-                        } else if from.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(
-                            to.trim_end_matches(['\\', '/']),
-                        ) {
-                            self.path_error = "From and To are the same folder — nothing would change.".into();
-                        } else {
-                            self.path_mappings.push(PathMapping {
-                                from,
-                                to,
-                                scope: self.path_scope_input.clone(),
-                                enabled: true,
-                            });
-                            self.path_from_input.clear();
-                            self.path_to_input.clear();
-                            self.path_error.clear();
-                            self.focused_panel = 4;
-                        }
-                    }
-                }
-
-                // ---- draggable panel splitters (resize the panels) ----
-                // Drawn last, on top of the panels, so the grab strips
-                // win over the panel contents underneath them.
-                let left_visible = self.show_queue || self.show_encoding;
-                let right_visible = self.show_presets || self.show_watch;
-                if left_visible && right_visible && full.width() > 0.0 {
-                    let cx = left_rect.max.x + gap / 2.0;
-                    let grab = Rect::from_min_size(
-                        egui::pos2(cx - 4.0, full.min.y),
-                        Vec2::new(8.0, full.height()),
-                    );
-                    let resp = panel_splitter(ui, grab, true, &pal, "split_columns");
-                    if resp.dragged() {
-                        self.panel_left_frac = clamp_panel_frac(
-                            self.panel_left_frac + resp.drag_delta().x / full.width(),
-                            0.25,
-                            0.85,
-                        );
-                        ui.ctx().request_repaint();
-                    }
-                }
-                if self.show_queue && self.show_encoding && full.height() > 0.0 {
-                    let cy = queue_rect.max.y + gap / 2.0;
-                    let grab = Rect::from_min_size(
-                        egui::pos2(left_rect.min.x, cy - 4.0),
-                        Vec2::new(left_rect.width(), 8.0),
-                    );
-                    let resp = panel_splitter(ui, grab, false, &pal, "split_queue_encoding");
-                    if resp.dragged() {
-                        self.panel_queue_frac = clamp_panel_frac(
-                            self.panel_queue_frac + resp.drag_delta().y / full.height(),
-                            0.18,
-                            0.85,
-                        );
-                        ui.ctx().request_repaint();
-                    }
-                }
-                if self.show_presets && self.show_watch && full.height() > 0.0 {
-                    let cy = preset_rect.max.y + gap / 2.0;
-                    let grab = Rect::from_min_size(
-                        egui::pos2(right_rect.min.x, cy - 4.0),
-                        Vec2::new(right_rect.width(), 8.0),
-                    );
-                    let resp = panel_splitter(ui, grab, false, &pal, "split_preset_watch");
-                    if resp.dragged() {
-                        let delta = resp.drag_delta().y / full.height();
-                        if self.show_path_mapping {
-                            self.panel_preset_frac_with_path = clamp_panel_frac(
-                                self.panel_preset_frac_with_path + delta,
-                                0.25,
-                                0.92,
-                            );
-                        } else {
-                            self.panel_preset_frac = clamp_panel_frac(
-                                self.panel_preset_frac + delta,
-                                0.25,
-                                0.92,
-                            );
-                        }
-                        ui.ctx().request_repaint();
-                    }
-                }
-                if self.show_watch && self.show_path_mapping {
-                    let stack_h = watch_rect.height() + gap + path_rect.height();
-                    if stack_h > 0.0 {
-                        let cy = watch_rect.max.y + gap / 2.0;
-                        let grab = Rect::from_min_size(
-                            egui::pos2(watch_rect.min.x, cy - 4.0),
-                            Vec2::new(watch_rect.width(), 8.0),
-                        );
-                        let resp = panel_splitter(ui, grab, false, &pal, "split_watch_path");
-                        if resp.dragged() {
-                            self.panel_watch_frac = clamp_panel_frac(
-                                self.panel_watch_frac + resp.drag_delta().y / stack_h,
-                                0.22,
-                                0.80,
-                            );
-                            ui.ctx().request_repaint();
-                        }
-                    }
-                }
-            });
+        self.show_workspace(ctx, pal);
+        self.show_preview_window(ctx, pal);
 
         // ============ dialogs ============
         self.show_add_source_dialog(ctx);
@@ -10519,7 +9572,6 @@ impl eframe::App for App {
         if bd::ui::show(ctx, &mut self.bd, legacy.as_ref()) {
             ctx.request_repaint();
         }
-
     }
 }
 
@@ -11716,11 +10768,9 @@ impl App {
                     {
                         Some(j) => {
                             let p = Path::new(&j.source);
-                            (
-                                // ffprobe first (reads MTS/TS too), MP4 boxes as fallback.
-                                probe_media(p, self.ffprobe_path.as_deref()),
-                                std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
-                            )
+                            // Remembered, never read while drawing: asking ffprobe
+                            // here on every frame froze this window at ~8 fps.
+                            media_info_cached(p, self.ffprobe_path.as_deref(), ctx)
                         }
                         None => (MediaInfo::default(), 0),
                     };
@@ -11899,8 +10949,7 @@ impl App {
                         gpu_engine: self.set_gpu_engine.clone(),
                     };
                     let src_path = PathBuf::from(&snap.source);
-                    let info = probe_media(&src_path, self.ffprobe_path.as_deref());
-                    let src_size = std::fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
+                    let (info, src_size) = media_info_cached(&src_path, self.ffprobe_path.as_deref(), ctx);
                     if fit_clicked {
                         if info.duration_secs > 0.0 {
                             let fit = fit_bitrate_kbps(
@@ -12484,6 +11533,9 @@ impl App {
     fn mx_build_task(&mut self) -> Result<muxer::MuxTask, String> {
         self.mx_fix_output_ext();
         let out = self.sp_output.trim().to_string();
+        if self.sp_probe_pending > 0 {
+            return Err("Still reading the tracks in the input files - try again in a moment.".into());
+        }
         if self.sp_mux_inputs.is_empty() {
             return Err("Add at least one input file first (add, or drag files onto the window).".into());
         }
@@ -13860,20 +12912,6 @@ mod tests {
                 assert_eq!(pal.dark, !light, "palette {:?} vs Windows light={light}", pal.dark);
             }
         }
-    }
-
-    #[test]
-    fn panel_splitter_fractions_are_clamped() {
-        // Resizable panels: a splitter fraction stays inside its
-        // bounds, so no panel can be dragged away completely.
-        assert_eq!(clamp_panel_frac(0.635, 0.25, 0.85), 0.635);
-        assert_eq!(clamp_panel_frac(0.05, 0.25, 0.85), 0.25);
-        assert_eq!(clamp_panel_frac(0.99, 0.25, 0.85), 0.85);
-        assert_eq!(clamp_panel_frac(0.585 - 1.0, 0.18, 0.85), 0.18);
-        assert_eq!(clamp_panel_frac(0.52 + 1.0, 0.22, 0.80), 0.80);
-        // ...and a drag of 20% of the width moves the split by 0.20.
-        let moved = clamp_panel_frac(0.635 - 0.20, 0.25, 0.85);
-        assert!((moved - 0.435).abs() < 0.001, "moved {moved}");
     }
 
     #[test]

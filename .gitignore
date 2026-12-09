@@ -1,16 +1,41 @@
-# Build output and local artefacts (never published)
+# Build output and packages (never published from here)
 target/
-shots/
+dist/
+rpmbuild/
+AppDir/
+squashfs-root/
+tools/
+node_modules/
+__pycache__/
+*.py[cod]
 *.pdb
 *.exe
+*.msi
 *.zip
 *.tar.gz
 *.dmg
+*.deb
+*.rpm
+*.AppImage
+*.wixpdb
+
+# Screenshots, logs and temporary or media files from testing
+shots/
 *.log
+*.tmp
+*.bak
 build-*.txt
 run-*.txt
 test-*.txt
 arm-check.txt
+/*.mp4
+/*.mkv
+/*.m2ts
+
+# Operating systems and editors
 .DS_Store
 Thumbs.db
-*.msi
+desktop.ini
+.vscode/
+.idea/
+*.swp

@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SRC = os.path.join(ROOT, "assets", "chimera-craft.jpg")
 LINUX_OUT = os.path.join(HERE, "linux", "chimeracraft.png")
+MAC_OUT = os.path.join(HERE, "macos", "chimeracraft.icns")
 ICO_OUTS = [
     os.path.join(ROOT, "assets", "chimera-craft.ico"),
     os.path.join(HERE, "windows", "chimeracraft.ico"),
@@ -40,6 +41,9 @@ ICO_OUTS = [
 # Windows icon sizes (small icons at 100/125/150/200% scaling, large icons,
 # Explorer views); 256 is the largest a .ico frame can be.
 ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
+
+# Linux icon theme (hicolor) sizes.
+LINUX_SIZES = [16, 24, 32, 48, 64, 128, 256, 512]
 
 
 def bmp_frame(img):
@@ -106,6 +110,19 @@ def main():
     linux = img.resize((512, 512), Image.LANCZOS)
     linux.save(LINUX_OUT)
     print("wrote", LINUX_OUT, linux.size)
+
+    # The Linux icon theme: one picture per standard size, so docks, menus
+    # and taskbars each get a sharp one (some ignore a lone 512x512).
+    for s in LINUX_SIZES:
+        path = os.path.join(HERE, "linux", "hicolor", f"{s}x{s}", "apps", "chimeracraft.png")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        img.resize((s, s), Image.LANCZOS).save(path, optimize=True)
+    print("wrote the Linux icon theme,", LINUX_SIZES)
+
+    # The macOS app icon.
+    os.makedirs(os.path.dirname(MAC_OUT), exist_ok=True)
+    img.save(MAC_OUT, format="ICNS")
+    print("wrote", MAC_OUT)
 
     ico = build_ico(img)
     for path in ICO_OUTS:

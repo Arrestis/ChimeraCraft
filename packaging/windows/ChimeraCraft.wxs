@@ -20,18 +20,28 @@
     Scope="perMachine"
     Compressed="yes">
     <MajorUpgrade
-      Schedule="afterInstallExecute"
+      Schedule="afterInstallInitialize"
       AllowSameVersionUpgrades="yes"
       DowngradeErrorMessage="A newer version of ChimeraCraft is already installed. Please uninstall it first, or install the newer version." />
     <MediaTemplate EmbedCab="yes" />
-    <Icon Id="ChimeraCraftIcon" SourceFile="packaging/windows/chimeracraft.ico" />
+    <!-- Icon shown in Windows' list of installed apps. (For an .msi the
+         icon's Id must end like the file it stands for: .exe.) -->
+    <Icon Id="ChimeraCraft.exe" SourceFile="packaging/windows/chimeracraft.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ChimeraCraft.exe" />
 
-    <StandardDirectory Id="ProgramFiles64Folder">
+    <!-- "Program Files", or "Program Files (x86)" / plain 32-bit Windows
+         for the x86 installer. -->
+    <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="ChimeraCraft">
         <Component Id="ChimeraCraftExeComponent" Guid="{7544B9BF-421B-419D-92B5-CAB953766CF1}">
           <File Id="ChimeraCraftExe" Name="ChimeraCraft.exe" Source="$(var.BinDir)\ChimeraCraft.exe" KeyPath="yes">
-            <Shortcut Id="ChimeraCraftStartMenu" Name="ChimeraCraft" Directory="ProgramMenuChimeraCraft" WorkingDirectory="INSTALLFOLDER" Icon="ChimeraCraftIcon" Advertise="yes" />
-            <Shortcut Id="ChimeraCraftDesktop" Name="ChimeraCraft" Directory="DesktopFolder" WorkingDirectory="INSTALLFOLDER" Icon="ChimeraCraftIcon" Advertise="yes" />
+            <!-- Ordinary shortcuts to the installed ChimeraCraft.exe, using
+                 the icon inside it (index 0, the default). They used to be
+                 "advertised" shortcuts, whose icon is a copy Windows keeps
+                 in its Installer folder, under this version's product code,
+                 and deletes on every update - so pinned and copied shortcuts went blank. -->
+            <Shortcut Id="ChimeraCraftStartMenu" Name="ChimeraCraft" Directory="ProgramMenuChimeraCraft" WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+            <Shortcut Id="ChimeraCraftDesktop" Name="ChimeraCraft" Directory="DesktopFolder" WorkingDirectory="INSTALLFOLDER" Advertise="no" />
           </File>
           <RemoveFolder Id="RemoveChimeraCraftMenu" Directory="ProgramMenuChimeraCraft" On="uninstall" />
         </Component>
@@ -57,6 +67,18 @@
       <ComponentRef Id="ChimeraCraftReadmeComponent" />
       <ComponentRef Id="ChimeraCraftLicenseComponent" />
     </Feature>
+
+    <!-- After installing or updating, ask Windows to redraw its icons (its
+         own ie4uinit tool; nothing is deleted and failure is ignored). -->
+    <?if $(sys.BUILDARCH) = x86 ?>
+      <?define SysDir = "SystemFolder" ?>
+    <?else?>
+      <?define SysDir = "System64Folder" ?>
+    <?endif?>
+    <CustomAction Id="RefreshIcons" Directory="INSTALLFOLDER" ExeCommand="&quot;[$(var.SysDir)]ie4uinit.exe&quot; -show" Execute="immediate" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RefreshIcons" After="InstallFinalize" Condition="NOT REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
 
     <!-- No custom UI tables: Windows Installer shows its own basic
          progress dialog, and msiexec /qn installs silently. This keeps

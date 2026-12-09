@@ -3,7 +3,9 @@
 //! picture instead of a blank/default icon.
 //!
 //! The icon is compiled with the Windows SDK resource compiler
-//! (rc.exe) into a .res file that is passed to the linker. If rc.exe
+//! (rc.exe) into a .res file that is passed to the linker. In a release
+//! build a missing icon stops the build, so a download can never go out
+//! without its picture. In a development build, if rc.exe
 //! cannot be found the build still succeeds (with a warning) and
 //! only the embedded icon is skipped; the window icon set in main()
 //! still applies while the program runs. On non-Windows targets
@@ -24,6 +26,10 @@ fn main() {
     }
     let ico = format!(r"{}\assets\chimera-craft.ico", manifest);
     if !std::path::Path::new(&ico).is_file() {
+        assert!(
+            std::env::var("PROFILE").as_deref() != Ok("release"),
+            "the program icon is missing: {ico}"
+        );
         println!("cargo:warning=program icon not found at {}; skipped", ico);
         return;
     }
@@ -37,7 +43,11 @@ fn main() {
         println!("cargo:warning=could not write the icon resource script; icon skipped");
         return;
     }
+    // Never release a program that silently lost its icon.
+    let must_have = std::env::var("PROFILE").map(|p| p == "release").unwrap_or(false)
+        && std::env::var("HOST").map(|h| h.contains("windows")).unwrap_or(false);
     let Some(rc) = find_rc() else {
+        assert!(!must_have, "rc.exe (Windows SDK) was not found, so the program icon cannot be embedded");
         println!("cargo:warning=rc.exe not found; program icon not embedded");
         return;
     };
@@ -51,6 +61,7 @@ fn main() {
             println!("cargo:rustc-link-arg-bin={}={}", bin, res_file);
         }
         _ => {
+            assert!(!must_have, "rc.exe could not compile the program icon ({})", ico);
             println!("cargo:warning=rc.exe could not compile the program icon; icon skipped");
         }
     }

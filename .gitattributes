@@ -1,0 +1,8 @@
+* text=auto
+# These run on Linux and macOS, which need Unix line endings.
+*.sh text eol=lf
+*.desktop text eol=lf
+*.in text eol=lf
+*.yml text eol=lf
+*.icns binary
+*.ico binary
