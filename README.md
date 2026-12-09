@@ -3,6 +3,16 @@
 A desktop media encoder for converting audio and video: queue files, pick a
 preset, set the output, and press start.
 
+## What's new in 0.7.2
+
+- **The icon works everywhere**: the cat-and-dog picture was checked in
+  every place an icon is used. The program file icon (File Explorer,
+  taskbar) and the running window icon already used it, but the Windows
+  installer shortcuts and the Linux menu/installer icon still showed an
+  older placeholder picture. Those packaging icons are now regenerated
+  from the same picture (`python packaging/make_icon.py`), so the
+  installer, shortcuts and Linux packages match the program.
+
 ## What's new in 0.7.1
 
 - **Browse no longer freezes the app**: folder listings now load in
@@ -137,7 +147,7 @@ On Windows you can also build an `.msi` installer with the [WiX
 Toolset](https://wixtoolset.org/) v5 (`dotnet tool install --global wix`):
 point `BinDir` at a folder holding `ChimeraCraft.exe`, the manual PDF,
 `README.txt` and `LICENSE.txt` (a copy of `LICENSE`), then
-`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.7.0 -d BinDir=<folder> -o ChimeraCraft.msi`
+`wix build packaging/windows/ChimeraCraft.wxs -arch x64 -d Version=0.7.2 -d BinDir=<folder> -o ChimeraCraft.msi`
 (`-arch x86` / `-arch arm64` for the other Windows builds). The release
 workflow builds all three `.msi` files automatically.
 

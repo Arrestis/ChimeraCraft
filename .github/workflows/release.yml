@@ -21,7 +21,7 @@ on:
       tag:
         description: "Release tag to create, e.g. v0.1.0"
         required: true
-        default: "v0.7.1"
+        default: "v0.7.2"
 
 permissions:
   contents: write
@@ -304,7 +304,7 @@ jobs:
           cat > ../RELEASE_NOTES.md <<'EOF'
           ## ChimeraCraft downloads
 
-          **New in this version:** a **Help > Install FFmpeg** menu link (one-click install on Windows/macOS, download-page link, and a copyable terminal command); **.m2v encoding support** (M2V MPEG-2 video-only format and presets, for disc authoring) alongside the existing **.mts/AVCHD encoding** presets; and **Windows .msi installers** for all three Windows builds.
+          **New in this version:** the program's cat-and-dog picture now shows everywhere the icon appears - it was checked and fixed so Windows installer shortcuts, the uninstall entry, the Linux menu icon and the program file itself all use the same picture (previously the installer and Linux icons still showed an older placeholder). All encoding features from earlier versions are unchanged.
 
           Pick the file for your computer:
 
