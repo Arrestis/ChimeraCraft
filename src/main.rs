@@ -15,6 +15,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 // existing queue/preset workflow.
 mod bd;
 mod i18n;
+mod muxer;
+
+/// Milliseconds since 1970, for unique temporary file names.
+fn unix_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
 
 // ---------- argument ----------
 #[derive(Parser, Debug)]
@@ -1892,6 +1901,8 @@ struct App {
 
     // Blu-ray authoring window (see the bd module)
     bd: bd::ui::BdDialogState,
+    /// The tsMuxeR-style Muxer window (tabs, output, meta file, queue).
+    mx: muxer::MuxerUi,
     gui_lang: String,
     gui_lang_search: String,
 
@@ -2157,6 +2168,7 @@ impl App {
             sp_chapters: String::new(),
             sp_rx: None,
             bd: bd::ui::BdDialogState::default(),
+            mx: muxer::MuxerUi::default(),
             gui_lang: initial_gui_lang(),
             gui_lang_search: String::new(),
             ui_scale: initial_ui_scale(is_screenshot_mode),
@@ -2206,7 +2218,7 @@ impl App {
         }
         if test_splitter {
             app.splitter_open = true;
-            app.sp_mode = "split".into();
+            app.sp_mode = "mux".into();
             app.sp_source = r"D:\Videos\Holiday.mts".into();
             app.sp_output = r"D:\Videos\Holiday.mts".into();
             app.sp_split_by = "time".into();
@@ -2233,6 +2245,7 @@ impl App {
                                 language: String::new(),
                                 selected: true,
                                 delay_ms: 0,
+                                track_id: 0,
                             },
                             MediaStream {
                                 index: 1,
@@ -2244,6 +2257,7 @@ impl App {
                                 language: "eng".into(),
                                 selected: true,
                                 delay_ms: 0,
+                                track_id: 0,
                             },
                         ],
                         duration_secs: 5400.0,
@@ -2262,6 +2276,7 @@ impl App {
                             language: "eng".into(),
                             selected: true,
                             delay_ms: 250,
+                            track_id: 0,
                         }],
                         duration_secs: 5400.0,
                         size_bytes: 12_000_000,
@@ -2269,6 +2284,13 @@ impl App {
                     },
                 ];
                 app.sp_output = r"D:\Videos\Film_muxed.m2ts".into();
+                app.mx.out_mode = muxer::OutMode::M2ts;
+                app.mx.sel_input = Some(0);
+                app.mx.sel_track = Some((0, 0));
+            }
+            // Dev-only: MEDIA_ENCODER_MUXER_TAB=0..6 picks the Muxer tab.
+            if let Some(t) = std::env::var("MEDIA_ENCODER_MUXER_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
+                app.mx.tab = t.min(6);
             }
         }
         if test_demux {
@@ -2287,6 +2309,7 @@ impl App {
                     language: String::new(),
                     selected: true,
                     delay_ms: 0,
+                    track_id: 0,
                 },
                 MediaStream {
                     index: 1,
@@ -2298,6 +2321,7 @@ impl App {
                     language: "eng".into(),
                     selected: true,
                     delay_ms: 0,
+                    track_id: 0,
                 },
                 MediaStream {
                     index: 2,
@@ -2309,6 +2333,7 @@ impl App {
                     language: "eng".into(),
                     selected: false,
                     delay_ms: 0,
+                    track_id: 0,
                 },
             ];
             app.sp_streams_source = app.sp_source.clone();
@@ -3174,6 +3199,7 @@ impl App {
             if self.sp_mode == "split" && ok {
                 self.sp_outputs = collect_named_parts(&self.sp_output);
             }
+            self.mx_after_finish(ok);
         }
     }
 
@@ -3203,7 +3229,17 @@ impl App {
             streams: self.sp_streams.clone(),
             mux_inputs: self.sp_mux_inputs.clone(),
             chapters: self.sp_chapters.clone(),
+            cut: None,
         };
+        self.start_splitter_job(job);
+    }
+
+    /// Check a Splitter/Muxer job in plain English, then run it in the
+    /// background (progress arrives through `sp_rx`).
+    fn start_splitter_job(&mut self, job: SplitterJob) {
+        if self.sp_running {
+            return;
+        }
         // Plain-English checks before anything is written.
         let problem: Option<String> = match job.mode.as_str() {
             "mux" => {
@@ -3595,7 +3631,16 @@ impl App {
                 self.dlg_error.clear();
                 self.browse_open = false;
             }
-            2 | 3 => {
+            4 => {
+                self.add_mux_input(path);
+                self.mx_after_inputs_changed();
+                self.browse_open = false;
+            }
+            6 => {
+                self.mx_join_file(path);
+                self.browse_open = false;
+            }
+            2 | 3 | 5 | 7 => {
                 if let Some(parent) = Path::new(&path).parent() {
                     let p = parent.to_string_lossy().to_string();
                     self.browse_go(p);
@@ -3621,6 +3666,47 @@ impl App {
 
     fn browse_confirm(&mut self) {
         match self.browse_mode {
+            4 | 6 => {
+                let mut chosen: Vec<String> = self.browse_selected.iter().cloned().collect();
+                chosen.sort_by_key(|a| file_name(a).to_lowercase());
+                if chosen.is_empty() {
+                    self.browse_error = "Click a file in the list first, then click Open.".to_string();
+                    return;
+                }
+                for path in chosen {
+                    if self.browse_mode == 4 {
+                        self.add_mux_input(path);
+                    } else {
+                        self.mx_join_file(path);
+                    }
+                }
+                self.mx_after_inputs_changed();
+                self.browse_selected.clear();
+                self.browse_open = false;
+            }
+            5 | 7 => {
+                let cur = self.browse_current.trim().to_string();
+                if cur.is_empty() {
+                    self.browse_error =
+                        "Double-click a drive or folder first, then click Choose This Folder.".to_string();
+                } else if self.browse_mode == 5 {
+                    self.sp_output = match self.mx.out_mode.ext() {
+                        Some(_) => {
+                            let name = Path::new(self.sp_output.trim())
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "output".into());
+                            Path::new(&cur).join(name).to_string_lossy().to_string()
+                        }
+                        None => cur,
+                    };
+                    self.mx_fix_output_ext();
+                    self.browse_open = false;
+                } else {
+                    self.mx.iso.folder = cur;
+                    self.browse_open = false;
+                }
+            }
             1 => {
                 let mut chosen: Vec<String> = self.browse_selected.iter().cloned().collect();
                 chosen.sort_by(|a, b| {
@@ -5508,6 +5594,10 @@ struct MediaStream {
     language: String,
     selected: bool,
     delay_ms: i64,
+    /// The id tsMuxeR uses for this track: the PID in .ts/.m2ts/.mts
+    /// files, otherwise the 1-based track number (0 = not known; index + 1
+    /// is used then).
+    track_id: u32,
 }
 
 /// One file in the tsMuxer-style input list, with the tracks found inside.
@@ -5535,6 +5625,27 @@ struct SplitterJob {
     streams: Vec<MediaStream>,
     mux_inputs: Vec<MuxInput>,
     chapters: String,
+    /// Keep only this stretch (start, end in seconds) - tsMuxeR-style cutting.
+    cut: Option<(f32, f32)>,
+}
+
+/// Put a cut (`-ss start -to end`) in front of the output path, which is
+/// always the last ffmpeg argument.
+fn insert_cut_args(args: &mut Vec<String>, cut: Option<(f32, f32)>) {
+    let Some((start, end)) = cut else { return };
+    let at = args.len().saturating_sub(1);
+    let mut extra = Vec::new();
+    if start > 0.0 {
+        extra.push("-ss".to_string());
+        extra.push(format!("{:.3}", start));
+    }
+    if end > start {
+        extra.push("-to".to_string());
+        extra.push(format!("{:.3}", end));
+    }
+    for (i, a) in extra.into_iter().enumerate() {
+        args.insert(at + i, a);
+    }
 }
 
 fn path_ext_lower(path: &str) -> String {
@@ -6073,6 +6184,7 @@ fn parse_streams_flat(text: &str) -> Vec<MediaStream> {
             language: String::new(),
             selected: true,
             delay_ms: 0,
+            track_id: 0,
         });
         let v = value.trim().trim_matches('"').to_string();
         match field {
@@ -6081,6 +6193,15 @@ fn parse_streams_flat(text: &str) -> Vec<MediaStream> {
             "width" => entry.width = v.parse().unwrap_or(0),
             "height" => entry.height = v.parse().unwrap_or(0),
             "channels" => entry.channels = v.parse().unwrap_or(0),
+            // Transport streams report the PID ("0x1011"); MP4/MKV a
+            // plain track number, or nothing.
+            "id" => {
+                entry.track_id = v
+                    .strip_prefix("0x")
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .or_else(|| v.parse().ok())
+                    .unwrap_or(0)
+            }
             "tags.language" => entry.language = v,
             _ => {}
         }
@@ -6158,6 +6279,7 @@ fn parse_streams_ffmpeg(text: &str) -> Vec<MediaStream> {
             language,
             selected: true,
             delay_ms: 0,
+            track_id: 0,
         });
     }
     out
@@ -6179,7 +6301,7 @@ fn probe_streams(
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=index,codec_type,codec_name,width,height,channels:stream_tags=language",
+                "stream=index,id,codec_type,codec_name,width,height,channels:stream_tags=language",
                 "-of",
                 "flat",
                 path,
@@ -6722,7 +6844,8 @@ fn run_splitter_job(job: SplitterJob, ffmpeg_exe: String, ffprobe_exe: String, t
             let mut outputs: Vec<String> = Vec::new();
             let ok;
             if job.split_by == "none" {
-                let args = build_mux_args(&job.mux_inputs, &chapters_arg, &job.output);
+                let mut args = build_mux_args(&job.mux_inputs, &chapters_arg, &job.output);
+                insert_cut_args(&mut args, job.cut);
                 ok = run_tool_pass(&ffmpeg_exe, &args, total, &tx);
             } else {
                 let total_size: u64 = job.mux_inputs.iter().map(|i| i.size_bytes).sum();
@@ -6749,8 +6872,9 @@ fn run_splitter_job(job: SplitterJob, ffmpeg_exe: String, ffprobe_exe: String, t
                     return;
                 }
                 let pattern = split_output_pattern(&job.output);
-                let args =
+                let mut args =
                     build_mux_segment_args(&job.mux_inputs, &chapters_arg, &pattern, segment_secs);
+                insert_cut_args(&mut args, job.cut);
                 ok = run_tool_pass(&ffmpeg_exe, &args, total, &tx);
                 if ok {
                     outputs = collect_named_parts(&job.output);
@@ -7768,6 +7892,13 @@ fn paint_text(painter: &egui::Painter, pos: egui::Pos2, text: &str, size: f32, c
 }
 
 /// Draws the tab strip; returns true when the close (x) was clicked.
+/// Space between a panel's frame and everything inside it, so no
+/// toolbar button or table touches or crosses the frame lines (the tab
+/// strip ends 21 px below the panel's top edge).
+const PANEL_PAD_X: f32 = 5.0;
+const PANEL_PAD_TOP: f32 = 25.0;
+const PANEL_PAD_BOTTOM: f32 = 5.0;
+
 fn tab_strip(ui: &egui::Ui, rect: Rect, title: &str, active: bool, pal: &Palette) -> bool {
     let painter = ui.painter();
     painter.rect_filled(
@@ -7820,6 +7951,53 @@ fn table_header(ui: &egui::Ui, rect: Rect, cols: &[(&str, f32)], pal: &Palette) 
         let x = rect.min.x + rect.width() * frac + 4.0;
         paint_text(painter, egui::pos2(x, rect.center().y), label, 11.0, pal.muted);
     }
+}
+
+/// A full-width button for the button columns beside the Muxer's lists.
+fn side_button(ui: &mut egui::Ui, label: &str, enabled: bool, width: f32) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized([width, 22.0], egui::Button::new(label)))
+        .inner
+}
+
+/// One table cell: text clipped to its width, left aligned, clickable.
+fn table_cell(ui: &mut egui::Ui, width: f32, text: &str, color: Color32, fill: Color32, header: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 19.0), Sense::click());
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, 0.0, fill);
+    }
+    if header {
+        painter.line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, Color32::from_black_alpha(90)));
+    }
+    let pos = if header { rect.center() } else { rect.left_center() + Vec2::new(4.0, 0.0) };
+    let align = if header { Align2::CENTER_CENTER } else { Align2::LEFT_CENTER };
+    painter.text(pos, align, text, FontId::proportional(11.5), color);
+    resp
+}
+
+/// A titled frame (like a classic group box) that keeps its contents
+/// inside its border.
+fn group_box<R>(ui: &mut egui::Ui, title: &str, pal: &Palette, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.add_space(2.0);
+    ui.label(egui::RichText::new(title).size(11.5).color(pal.text));
+    egui::Frame::none()
+        .stroke(Stroke::new(1.0, pal.border))
+        .rounding(3.0)
+        .inner_margin(egui::Margin::same(6.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+/// "Label [number]" on one row.
+fn labeled_number(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        ui.add_sized([120.0, 18.0], egui::Label::new(label));
+        ui.add(egui::DragValue::new(value).clamp_range(range).speed(10.0).max_decimals(3));
+    });
 }
 
 fn small_button(ui: &mut egui::Ui, label: &str, tooltip: &str, pal: &Palette) -> egui::Response {
@@ -9003,7 +9181,14 @@ impl eframe::App for App {
         let dropped: Vec<PathBuf> = ctx
             .input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for path in dropped {
-            self.add_job_from_path(&path);
+            // With the Muxer open, dropped files become its inputs (as in
+            // tsMuxeR); otherwise they go into the encoding queue.
+            if self.splitter_open && self.mx.tab == 0 {
+                self.add_mux_input(path.to_string_lossy().to_string());
+                self.mx_after_inputs_changed();
+            } else {
+                self.add_job_from_path(&path);
+            }
         }
 
         // ---- delete key removes selected queue row ----
@@ -9307,8 +9492,8 @@ impl eframe::App for App {
                         self.show_queue = false;
                     }
                     let content = Rect::from_min_max(
-                        egui::pos2(queue_rect.min.x + 2.0, queue_rect.min.y + 21.0),
-                        egui::pos2(queue_rect.max.x - 2.0, queue_rect.max.y - 2.0),
+                        egui::pos2(queue_rect.min.x + PANEL_PAD_X, queue_rect.min.y + PANEL_PAD_TOP),
+                        egui::pos2(queue_rect.max.x - PANEL_PAD_X, queue_rect.max.y - PANEL_PAD_BOTTOM),
                     );
                     let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
                     // toolbar
@@ -9569,7 +9754,7 @@ impl eframe::App for App {
                         self.show_encoding = false;
                     }
                     let content = Rect::from_min_max(
-                        egui::pos2(encoding_rect.min.x + 6.0, encoding_rect.min.y + 21.0),
+                        egui::pos2(encoding_rect.min.x + 6.0, encoding_rect.min.y + PANEL_PAD_TOP + 2.0),
                         egui::pos2(encoding_rect.max.x - 6.0, encoding_rect.max.y - 6.0),
                     );
                     self.update_preview(ctx);
@@ -9778,8 +9963,8 @@ impl eframe::App for App {
                         self.show_presets = false;
                     }
                     let content = Rect::from_min_max(
-                        egui::pos2(preset_rect.min.x + 2.0, preset_rect.min.y + 21.0),
-                        egui::pos2(preset_rect.max.x - 2.0, preset_rect.max.y - 2.0),
+                        egui::pos2(preset_rect.min.x + PANEL_PAD_X, preset_rect.min.y + PANEL_PAD_TOP),
+                        egui::pos2(preset_rect.max.x - PANEL_PAD_X, preset_rect.max.y - PANEL_PAD_BOTTOM),
                     );
                     let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
                     // toolbar
@@ -10008,8 +10193,8 @@ impl eframe::App for App {
                         self.show_watch = false;
                     }
                     let content = Rect::from_min_max(
-                        egui::pos2(watch_rect.min.x + 2.0, watch_rect.min.y + 21.0),
-                        egui::pos2(watch_rect.max.x - 2.0, watch_rect.max.y - 2.0),
+                        egui::pos2(watch_rect.min.x + PANEL_PAD_X, watch_rect.min.y + PANEL_PAD_TOP),
+                        egui::pos2(watch_rect.max.x - PANEL_PAD_X, watch_rect.max.y - PANEL_PAD_BOTTOM),
                     );
                     let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
                     child.horizontal(|ui| {
@@ -10113,8 +10298,8 @@ impl eframe::App for App {
                         self.show_path_mapping = false;
                     }
                     let content = Rect::from_min_max(
-                        egui::pos2(path_rect.min.x + 4.0, path_rect.min.y + 21.0),
-                        egui::pos2(path_rect.max.x - 4.0, path_rect.max.y - 2.0),
+                        egui::pos2(path_rect.min.x + PANEL_PAD_X, path_rect.min.y + PANEL_PAD_TOP),
+                        egui::pos2(path_rect.max.x - 4.0, path_rect.max.y - PANEL_PAD_BOTTOM),
                     );
                     let mut child = ui.child_ui(content, egui::Layout::top_down(egui::Align::LEFT));
                     let rules_snapshot = self.path_mappings.clone();
@@ -10835,16 +11020,22 @@ impl App {
             1 => "Open a folder, then click a file to use as the source.",
             2 => "Open the folder you want to watch, then choose it.",
             3 => "Open the folder you want to search, then choose it.",
+            4 => "Open a folder, then click the files to add to the Muxer.",
+            5 => "Open the folder the Muxer should write to, then choose it.",
+            6 => "Open a folder, then click the file to join onto the end of the first input.",
+            7 => "Open the folder that contains BDMV (and CERTIFICATE), then choose it.",
             _ => "Open a folder by double-clicking it, then click files to tick them.",
         };
         let primary_label = match mode {
             1 => format!("Open Selected File ({})", selected_snapshot.len()),
-            2 => "Choose This Folder".to_string(),
+            2 | 5 | 7 => "Choose This Folder".to_string(),
             3 => "Search in This Folder".to_string(),
+            4 => format!("Add to Muxer ({})", selected_snapshot.len()),
+            6 => format!("Join ({})", selected_snapshot.len()),
             _ => format!("Add Selected to Queue ({})", selected_snapshot.len()),
         };
         let can_confirm = match mode {
-            2 | 3 => !current_before.trim().is_empty(),
+            2 | 3 | 5 | 7 => !current_before.trim().is_empty(),
             _ => !selected_snapshot.is_empty(),
         };
 
@@ -12182,549 +12373,981 @@ impl App {
         self.about_open = open;
     }
 
+    // ---------- tsMuxeR-style Muxer window ----------
+
+    /// Longest input, in seconds (0 when unknown).
+    fn mx_total_secs(&self) -> f32 {
+        self.sp_mux_inputs.iter().map(|i| i.duration_secs).fold(0.0f32, f32::max)
+    }
+
+    /// The ticked tracks, as meta-file lines need them.
+    fn mx_meta_tracks(&self) -> Vec<muxer::MetaTrack> {
+        let mut v = Vec::new();
+        let video = self
+            .sp_mux_inputs
+            .iter()
+            .flat_map(|i| i.streams.iter())
+            .find(|s| s.kind == "video" && s.width > 0)
+            .map(|s| (s.width, s.height))
+            .unwrap_or((0, 0));
+        for input in &self.sp_mux_inputs {
+            let ts = is_ts_path(&input.path);
+            for st in input.streams.iter().filter(|s| s.selected) {
+                v.push(muxer::MetaTrack {
+                    kind: st.kind.clone(),
+                    codec: st.codec.clone(),
+                    path: input.path.clone(),
+                    track_id: if st.track_id > 0 {
+                        st.track_id
+                    } else if ts {
+                        0
+                    } else {
+                        st.index + 1
+                    },
+                    lang: st.language.clone(),
+                    delay_ms: st.delay_ms,
+                    width: video.0,
+                    height: video.1,
+                });
+            }
+        }
+        v
+    }
+
+    /// Rebuild the meta text from the settings (when that box is ticked).
+    fn mx_refresh_meta(&mut self) {
+        if self.mx.settings.meta_auto {
+            let tracks = self.mx_meta_tracks();
+            let total = self.mx_total_secs();
+            self.mx.settings.meta_text =
+                muxer::build_meta(&tracks, &self.mx.settings, self.mx.out_mode, total);
+        }
+    }
+
+    /// Give the output the ending that matches the chosen Output kind.
+    fn mx_fix_output_ext(&mut self) {
+        let out = self.sp_output.trim().to_string();
+        if out.is_empty() {
+            return;
+        }
+        match self.mx.out_mode.ext() {
+            Some(ext) => {
+                self.sp_output = Path::new(&out).with_extension(ext).to_string_lossy().to_string();
+            }
+            None => {
+                // A folder: drop a file ending if one is there.
+                let p = Path::new(&out);
+                if p.extension().is_some() && !p.is_dir() {
+                    self.sp_output = p.with_extension("").to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+
+    /// After inputs change: default the output next to the first input.
+    fn mx_after_inputs_changed(&mut self) {
+        if self.sp_output.trim().is_empty() {
+            if let Some(first) = self.sp_mux_inputs.first() {
+                let p = Path::new(&first.path);
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "output".into());
+                let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                self.sp_output = match self.mx.out_mode.ext() {
+                    Some(ext) => dir.join(format!("{}_muxed.{}", stem, ext)).to_string_lossy().to_string(),
+                    None => dir.join(format!("{}_disc", stem)).to_string_lossy().to_string(),
+                };
+            }
+        }
+        if self.mx.sel_input.map(|i| i >= self.sp_mux_inputs.len()).unwrap_or(false) {
+            self.mx.sel_input = None;
+        }
+        self.mx.sel_track = None;
+    }
+
+    /// Join a file onto the end of the first input (tsMuxeR's "join").
+    fn mx_join_file(&mut self, path: String) {
+        let path = path.trim().trim_matches('"').to_string();
+        if path.is_empty() {
+            self.sp_status = "Type or pick the file to join first.".into();
+            return;
+        }
+        if self.sp_mux_inputs.is_empty() {
+            self.add_mux_input(path);
+            return;
+        }
+        if !self.sp_join_files.iter().any(|f| f == &path) {
+            self.sp_join_files.push(path.clone());
+            self.sp_status = format!("{} will be joined onto the end of {}.", file_name(&path), file_name(&self.sp_mux_inputs[0].path));
+        }
+    }
+
+    /// Turn the window's state into one runnable task.
+    fn mx_build_task(&mut self) -> Result<muxer::MuxTask, String> {
+        self.mx_fix_output_ext();
+        let out = self.sp_output.trim().to_string();
+        if self.sp_mux_inputs.is_empty() {
+            return Err("Add at least one input file first (add, or drag files onto the window).".into());
+        }
+        if out.is_empty() {
+            return Err(format!("Type where the result should go ({}), or click Browse.", self.mx.out_mode.field_label()));
+        }
+        let first = self.sp_mux_inputs[0].path.clone();
+        let label = format!("{}: {} -> {}", self.mx.out_mode.label(), file_name(&first), file_name(&out));
+        if !self.mx.tsmuxer_checked {
+            self.mx.tsmuxer = muxer::find_tsmuxer();
+            self.mx.tsmuxer_checked = true;
+        }
+        if self.mx.tsmuxer.is_some() && self.sp_join_files.is_empty() {
+            self.mx_refresh_meta();
+            let meta = self.mx.settings.meta_text.clone();
+            if meta.lines().filter(|l| !l.trim().is_empty()).count() < 2 {
+                return Err("No ticked track can be muxed by tsMuxeR (AV1, Opus and a few others can't). Tick another track or use MKV with ffmpeg.".into());
+            }
+            return Ok(muxer::MuxTask::TsMuxer { label, meta, output: out });
+        }
+        if self.mx.out_mode.needs_tsmuxer() {
+            return Err("Blu-ray ISO, Blu-ray folder and AVCHD folder are made by tsMuxeR, which is not installed. Install tsMuxeR (free), or click Save meta file and open it in tsMuxeR, or use the Blu-ray button and DiscCraft.".into());
+        }
+        let s = self.mx.settings.clone();
+        if s.split == muxer::SplitMode::Chapters {
+            return Err("Splitting at chapters needs tsMuxeR. Choose splitting by duration or by size instead.".into());
+        }
+        let split_by = match s.split {
+            muxer::SplitMode::Duration => "time",
+            muxer::SplitMode::Size => "size",
+            _ => "none",
+        };
+        let mut job = SplitterJob {
+            mode: "mux".into(),
+            source: first.clone(),
+            audio: String::new(),
+            subtitle: String::new(),
+            files: Vec::new(),
+            output: out.clone(),
+            split_by: split_by.into(),
+            segment_secs: s.split_secs.max(1) as f32,
+            parts: 2,
+            size_mb: s.split_size_mb(),
+            streams: Vec::new(),
+            mux_inputs: self.sp_mux_inputs.clone(),
+            chapters: String::new(),
+            cut: s.cut_secs(),
+        };
+        if !self.sp_join_files.is_empty() {
+            if self.sp_mux_inputs.len() > 1 {
+                return Err("Joining works on one file at a time: remove the other inputs, join, then mux the joined file with them.".into());
+            }
+            job.mode = "join".into();
+            job.files = std::iter::once(first.clone()).chain(self.sp_join_files.iter().cloned()).collect();
+            return Ok(muxer::MuxTask::Ffmpeg { label, job });
+        }
+        if self.mx.out_mode == muxer::OutMode::Demux {
+            let input = &self.sp_mux_inputs[0];
+            job.mode = "demux".into();
+            job.streams = input.streams.clone();
+            return Ok(muxer::MuxTask::Ffmpeg { label, job });
+        }
+        // Chapters from the Blu-ray tab go into MKV and M2TS outputs.
+        if self.mx.out_mode != muxer::OutMode::Ts && s.chapters != muxer::ChapterMode::None {
+            let times = muxer::chapter_times(&s, self.mx_total_secs());
+            if !times.is_empty() {
+                let mut text = String::new();
+                for (i, t) in times.iter().enumerate() {
+                    text.push_str(&format!("CHAPTER{:02}={}\nCHAPTER{:02}NAME=Chapter {}\n", i + 1, muxer::fmt_clock(*t, true), i + 1, i + 1));
+                }
+                let p = std::env::temp_dir().join(format!("chimeracraft_chapters_{}_{}.txt", std::process::id(), unix_millis()));
+                if std::fs::write(&p, text).is_ok() {
+                    job.chapters = p.to_string_lossy().to_string();
+                }
+            }
+        }
+        if self.sp_mux_inputs.len() == 1 && !self.ffmpeg_available && split_by != "none" && is_ts_path(&first) {
+            // Without ffmpeg, a transport stream can still be split by size.
+            job.mode = "split".into();
+            job.split_by = "size".into();
+        }
+        Ok(muxer::MuxTask::Ffmpeg { label, job })
+    }
+
+    fn mx_run_task(&mut self, task: muxer::MuxTask) {
+        match task {
+            muxer::MuxTask::Ffmpeg { job, .. } => {
+                if job.mode == "demux" {
+                    self.sp_streams = job.streams.clone();
+                    self.sp_streams_source = job.source.clone();
+                }
+                self.sp_mode = job.mode.clone();
+                self.start_splitter_job(job);
+            }
+            muxer::MuxTask::TsMuxer { meta, output, .. } => {
+                let Some(exe) = self.mx.tsmuxer.clone() else {
+                    self.sp_status = "tsMuxeR was not found.".into();
+                    return;
+                };
+                self.sp_mode = "tsmuxer".into();
+                self.sp_running = true;
+                self.sp_progress = 0.0;
+                self.sp_status = "tsMuxeR is muxing...".into();
+                let (tx, rx) = mpsc::channel::<SplitMsg>();
+                self.sp_rx = Some(rx);
+                std::thread::spawn(move || muxer::run_tsmuxer(exe, meta, output, tx));
+            }
+        }
+    }
+
+    /// Start muxing: the queue when it has jobs, otherwise the current settings.
+    fn mx_start(&mut self) {
+        if self.sp_running {
+            return;
+        }
+        if !self.mx.queue.is_empty() {
+            self.mx.queue_running = true;
+            let task = self.mx.queue.remove(0);
+            self.mx_run_task(task);
+            return;
+        }
+        match self.mx_build_task() {
+            Ok(task) => self.mx_run_task(task),
+            Err(e) => self.sp_status = e,
+        }
+    }
+
+    /// A Muxer job ended: open the folder if asked, and run the next queued job.
+    fn mx_after_finish(&mut self, ok: bool) {
+        if ok && self.mx.settings.open_folder_when_done {
+            let out = self.sp_output.trim().to_string();
+            let dir = if Path::new(&out).is_dir() {
+                out
+            } else {
+                Path::new(&out).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+            };
+            if !dir.is_empty() {
+                let _ = bd::disccraft::open_folder(&dir);
+            }
+        }
+        if self.mx.queue_running {
+            if ok && !self.mx.queue.is_empty() {
+                let task = self.mx.queue.remove(0);
+                self.mx_run_task(task);
+            } else {
+                self.mx.queue_running = false;
+            }
+        }
+    }
+
+    fn mx_save_meta(&mut self) {
+        self.mx_refresh_meta();
+        let out = self.sp_output.trim();
+        let path = if out.is_empty() {
+            match self.sp_mux_inputs.first() {
+                Some(i) => Path::new(&i.path).with_extension("meta"),
+                None => {
+                    self.sp_status = "Add an input or type an output name first, so the meta file has somewhere to go.".into();
+                    return;
+                }
+            }
+        } else if Path::new(out).is_dir() || self.mx.out_mode.ext().is_none() {
+            PathBuf::from(format!("{}.meta", out.trim_end_matches(['\\', '/'])))
+        } else {
+            Path::new(out).with_extension("meta")
+        };
+        self.sp_status = match std::fs::write(&path, &self.mx.settings.meta_text) {
+            Ok(()) => format!("Saved the meta file: {}", path.display()),
+            Err(e) => format!("Could not save {}: {}", path.display(), e),
+        };
+    }
+
+    fn mx_open_meta(&mut self) {
+        let typed = self.sp_mux_input.trim().trim_matches('"').to_string();
+        let out = self.sp_output.trim().to_string();
+        let candidates = [
+            PathBuf::from(&typed),
+            Path::new(&out).with_extension("meta"),
+            PathBuf::from(format!("{}.meta", out)),
+        ];
+        let Some(path) = candidates.iter().find(|p| p.extension().map(|e| e == "meta").unwrap_or(false) && p.is_file()) else {
+            self.sp_status = "Type the .meta file's path in the File box (Input tab), then click Open meta file.".into();
+            return;
+        };
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                for p in muxer::meta_input_paths(&text) {
+                    if !self.sp_mux_inputs.iter().any(|i| i.path == p) {
+                        self.add_mux_input(p);
+                    }
+                }
+                self.mx_after_inputs_changed();
+                self.mx.settings.meta_auto = false;
+                self.mx.settings.meta_text = text;
+                self.sp_status = format!("Opened {} (the meta text is used as written; tick \"Build the meta file\" to rebuild it).", path.display());
+            }
+            Err(e) => self.sp_status = format!("Could not read {}: {}", path.display(), e),
+        }
+    }
+
+    /// BDMV folder -> ISO: hand the folder to DiscCraft, which builds and burns the ISO.
+    fn mx_build_iso(&mut self) {
+        let f = self.mx.iso.folder.trim().trim_matches('"').to_string();
+        let bdmv = Path::new(&f).join("BDMV");
+        if f.is_empty() || !bdmv.is_dir() {
+            self.mx.iso.status = "Choose the folder that contains BDMV (Browse...).".into();
+            return;
+        }
+        let out = if self.mx.iso.output.trim().is_empty() {
+            format!("{}.iso", f.trim_end_matches(['\\', '/']))
+        } else {
+            self.mx.iso.output.trim().to_string()
+        };
+        self.mx.iso.output = out.clone();
+        let (disc, sectors, layers) = muxer::DISC_TYPES[self.mx.iso.disc.min(muxer::DISC_TYPES.len() - 1)];
+        let sheet = serde_json::json!({
+            "format": "chimeracraft-disccraft-handoff",
+            "version": 1,
+            "created_by": format!("ChimeraCraft {}", env!("CARGO_PKG_VERSION")),
+            "action": "bdmv-to-iso",
+            "bdmv_folder": f,
+            "output_iso": out,
+            "disc_type": disc,
+            "free_sectors": sectors,
+            "layers": layers,
+            "layer_breaks": muxer::layer_breaks(sectors, layers),
+            "disc_label": self.mx.iso.label.trim(),
+        });
+        let sheet_path = Path::new(&out).with_extension("disccraft.json");
+        if let Err(e) = std::fs::write(&sheet_path, serde_json::to_string_pretty(&sheet).unwrap_or_default()) {
+            self.mx.iso.status = format!("Could not write {}: {}", sheet_path.display(), e);
+            return;
+        }
+        self.mx.iso.status = match bd::disccraft::find_disccraft() {
+            Some(exe) => match bd::disccraft::launch(&exe, &sheet_path) {
+                Ok(()) => format!("Opened DiscCraft to build {} (sheet: {}).", out, sheet_path.display()),
+                Err(e) => e,
+            },
+            None => format!("Wrote {}. DiscCraft was not found - open that sheet from DiscCraft to build and burn the ISO.", sheet_path.display()),
+        };
+    }
+
     fn show_splitter_dialog(&mut self, ctx: &egui::Context) {
-        let pal = active_palette(ctx);
         if !self.splitter_open {
             return;
         }
-        let mut open = self.splitter_open;
-        let mut start_clicked = false;
-        let mut close_clicked = false;
-        let mut remove_part: Option<usize> = None;
-        let mut add_part_clicked = false;
-        let mut find_parts_clicked = false;
-        let mut use_selected_clicked = false;
-        let mut read_streams_clicked = false;
-        let mut select_all: Option<bool> = None;
-        let mut mux_add_clicked = false;
-        let mut mux_add_queue = false;
-        egui::Window::new("Muxer")
+        let pal = active_palette(ctx);
+        if !self.mx.tsmuxer_checked {
+            self.mx.tsmuxer = muxer::find_tsmuxer();
+            self.mx.tsmuxer_checked = true;
+        }
+        self.mx_refresh_meta();
+        const TABS: [&str; 7] = ["Input", "General", "Blu-ray", "Split & cut", "Subtitles", "About", "BDMV folder -> ISO"];
+        const SIDE_W: f32 = 104.0;
+        let mut open = true;
+        let mut act_add = false;
+        let mut act_add_queue = false;
+        let mut act_add_typed = false;
+        let mut act_join = false;
+        let mut act_join_typed = false;
+        let mut act_remove_input = false;
+        let mut act_scan = false;
+        let mut act_up = false;
+        let mut act_down = false;
+        let mut act_remove_track = false;
+        let mut act_remove_all = false;
+        let mut act_browse_out = false;
+        let mut act_start = false;
+        let mut act_queue_add = false;
+        let mut act_save_meta = false;
+        let mut act_open_meta = false;
+        let mut act_iso_browse = false;
+        let mut act_iso_build = false;
+        let mut act_close = false;
+        let mut new_sel_input: Option<usize> = None;
+        let mut new_sel_track: Option<(usize, usize)> = None;
+        let border = Stroke::new(1.0, pal.border);
+
+        egui::Window::new("ChimeraCraft Muxer")
+            .id(egui::Id::new("muxer_window"))
             .open(&mut open)
-            .resizable(true)
-            .default_size(Vec2::new(640.0, 560.0))
-            .min_width(480.0)
-            .min_height(320.0)
+            // A fixed size that always fits on screen, so nothing inside
+            // can push the window (and its buttons) past the edges.
+            .fixed_size(Vec2::new(
+                (ctx.screen_rect().width() - 40.0).clamp(640.0, 980.0),
+                (ctx.screen_rect().height() - 80.0).clamp(480.0, 720.0),
+            ))
+            .default_pos(egui::pos2(
+                ctx.screen_rect().center().x - (ctx.screen_rect().width() - 40.0).clamp(640.0, 980.0) / 2.0,
+                40.0,
+            ))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Mux tracks from several files into one (tsMuxer-style), split a file into numbered parts, join parts back into one file, combine a separate video file and sound file, or take a file apart into its picture, sound and subtitle tracks. Everything is stream copy — nothing is re-encoded, so quality is unchanged and it is fast.")
-                        .size(11.5)
-                        .color(pal.muted),
-                );
-                ui.add_space(4.0);
+                let iso_tab = self.mx.tab == 6;
+                // ---- tabs ----
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(self.sp_mode == "mux", "Mux").clicked() {
-                        self.sp_mode = "mux".into();
-                    }
-                    if ui.selectable_label(self.sp_mode == "split", "Split").clicked() {
-                        self.sp_mode = "split".into();
-                    }
-                    if ui.selectable_label(self.sp_mode == "join", "Join").clicked() {
-                        self.sp_mode = "join".into();
-                    }
-                    if ui.selectable_label(self.sp_mode == "combine", "Combine").clicked() {
-                        self.sp_mode = "combine".into();
-                    }
-                    if ui.selectable_label(self.sp_mode == "demux", "Demux").clicked() {
-                        self.sp_mode = "demux".into();
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (i, name) in TABS.iter().enumerate() {
+                        let sel = self.mx.tab == i;
+                        let b = egui::Button::new(egui::RichText::new(*name).size(12.0).color(pal.text))
+                            .fill(if sel { pal.selected_bg } else { pal.button_bg })
+                            .stroke(Stroke::new(1.0, if sel { pal.focus_border } else { pal.border }));
+                        if ui.add(b).clicked() {
+                            self.mx.tab = i;
+                        }
                     }
                 });
-                ui.separator();
-
-                if self.sp_mode == "mux" {
-                    ui.label(egui::RichText::new("Input files (picture, sound, subtitles)").strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_mux_input)
-                                .desired_width(360.0)
-                                .hint_text(r"D:\Videos\Film.m2ts"),
-                        );
-                        if ui.button("Add file").clicked() {
-                            mux_add_clicked = true;
-                        }
-                        if ui.button("Add from queue").clicked() {
-                            mux_add_queue = true;
-                        }
-                    });
-                    if self.sp_mux_inputs.is_empty() {
-                        ui.label(
-                            egui::RichText::new("No files yet: add a picture, sound or subtitle file, then tick the tracks you want in the output.")
-                                .size(11.0)
-                                .color(pal.muted),
-                        );
-                    }
-                    let mut remove_mux: Option<usize> = None;
-                    let mut probe_mux: Option<usize> = None;
-                    for (i, input) in self.sp_mux_inputs.iter_mut().enumerate() {
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(file_name(&input.path)).strong());
-                            let mut meta: Vec<String> = Vec::new();
-                            if input.duration_secs > 0.0 {
-                                meta.push(fmt_clock(input.duration_secs));
-                            }
-                            if input.size_bytes > 0 {
-                                meta.push(fmt_bytes(input.size_bytes));
-                            }
-                            if !meta.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(meta.join(" · "))
-                                        .size(10.5)
-                                        .color(pal.muted),
-                                );
-                            }
-                            if ui.small_button("Read tracks").clicked() {
-                                probe_mux = Some(i);
-                            }
-                            if ui.small_button("Remove").clicked() {
-                                remove_mux = Some(i);
-                            }
-                        });
-                        ui.label(
-                            egui::RichText::new(&input.path)
-                                .size(10.0)
-                                .color(pal.muted),
-                        );
-                        if !input.error.is_empty() {
-                            ui.label(
-                                egui::RichText::new(&input.error)
-                                    .size(10.5)
-                                    .color(pal.link),
-                            );
-                        }
-                        for st in input.streams.iter_mut() {
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut st.selected, "");
-                                let color = if st.selected { pal.text } else { pal.muted };
-                                ui.label(
-                                    egui::RichText::new(media_stream_label(st))
-                                        .size(11.0)
-                                        .color(color),
-                                );
-                                ui.label(egui::RichText::new("delay").size(10.0).color(pal.muted));
-                                ui.add(
-                                    egui::DragValue::new(&mut st.delay_ms)
-                                        .clamp_range(-60000..=60000)
-                                        .speed(10.0)
-                                        .suffix(" ms"),
-                                );
-                                ui.label(egui::RichText::new("lang").size(10.0).color(pal.muted));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut st.language)
-                                        .desired_width(44.0),
-                                );
-                            });
-                        }
-                    }
-                    if let Some(i) = probe_mux {
-                        self.probe_mux_input(i);
-                    }
-                    if let Some(i) = remove_mux {
-                        self.sp_mux_inputs.remove(i);
-                    }
-                    if mux_add_clicked {
-                        let path = self.sp_mux_input.clone();
-                        self.add_mux_input(path);
-                    }
-                    if mux_add_queue {
-                        self.add_mux_from_queue();
-                    }
-                    ui.separator();
-                    ui.label(egui::RichText::new("Output").strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_output)
-                                .desired_width(420.0)
-                                .hint_text(r"D:\Videos\Film_muxed.m2ts"),
-                        );
-                        container_combo(ui, &mut self.sp_output, "mux_container");
-                    });
-                    ui.label(egui::RichText::new("Split & cut").strong());
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.sp_mux_split, "none".to_string(), "No split");
-                        ui.radio_value(&mut self.sp_mux_split, "time".to_string(), "Every");
-                        ui.add(egui::DragValue::new(&mut self.sp_minutes).clamp_range(0..=1440).speed(1.0));
-                        ui.label("min");
-                        ui.add(egui::DragValue::new(&mut self.sp_seconds).clamp_range(0..=59).speed(1.0));
-                        ui.label("sec");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.sp_mux_split, "size".to_string(), "No bigger than");
-                        ui.add(egui::DragValue::new(&mut self.sp_size_mb).clamp_range(1..=104856).speed(1.0));
-                        ui.label("MB per part");
-                        ui.radio_value(&mut self.sp_mux_split, "parts".to_string(), "Into");
-                        ui.add(egui::DragValue::new(&mut self.sp_parts).clamp_range(2..=100).speed(1.0));
-                        ui.label("parts");
-                    });
-                    ui.label(egui::RichText::new("Chapters file (optional):").strong());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.sp_chapters)
-                            .desired_width(420.0)
-                            .hint_text(r"D:\Videos\chapters.txt"),
-                    );
-                    ui.label(
-                        egui::RichText::new("Chapters: lines like CHAPTER01=00:00:00.000 and CHAPTER01NAME=Intro, or an ffmetadata file. Tracks are copied in list order; a delay shifts a track (a negative delay shifts the others instead). PGS subtitles need MKV or M2TS, not MP4.")
-                            .size(10.5)
-                            .color(pal.muted),
-                    );
-                    let files = self.sp_mux_inputs.len();
-                    let ticked: usize = self
-                        .sp_mux_inputs
-                        .iter()
-                        .map(|i| i.streams.iter().filter(|s| s.selected).count())
-                        .sum();
-                    let longest = self
-                        .sp_mux_inputs
-                        .iter()
-                        .map(|i| i.duration_secs)
-                        .fold(0.0f32, f32::max);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} file(s) · {} track(s) ticked · about {} long",
-                            files,
-                            ticked,
-                            if longest > 0.0 {
-                                fmt_clock(longest)
-                            } else {
-                                "unknown length".to_string()
-                            }
-                        ))
-                        .size(10.5)
-                        .color(pal.muted),
-                    );
-                }
-
-                if self.sp_mode == "split" {
-                    ui.label(egui::RichText::new("File to split:").strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_source)
-                                .desired_width(380.0)
-                                .hint_text(r"D:\Videos\Holiday.mts"),
-                        );
-                        if ui.button("Use selected queue file").clicked() {
-                            use_selected_clicked = true;
-                        }
-                    });
-                    ui.add_space(2.0);
-                    ui.label(egui::RichText::new("Split it:").strong());
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.sp_split_by, "time".to_string(), "Every");
-                        ui.add(egui::DragValue::new(&mut self.sp_minutes).clamp_range(0..=1440).speed(1.0));
-                        ui.label("min");
-                        ui.add(egui::DragValue::new(&mut self.sp_seconds).clamp_range(0..=59).speed(1.0));
-                        ui.label("sec per part");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.sp_split_by, "parts".to_string(), "Into");
-                        ui.add(egui::DragValue::new(&mut self.sp_parts).clamp_range(2..=100).speed(1.0));
-                        ui.label("equal parts");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut self.sp_split_by, "size".to_string(), "No bigger than");
-                        ui.add(egui::DragValue::new(&mut self.sp_size_mb).clamp_range(1..=104856).speed(1.0));
-                        ui.label("MB per part");
-                    });
-                    ui.label(egui::RichText::new("Output file (base name):").strong());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.sp_output)
-                            .desired_width(380.0)
-                            .hint_text(r"D:\Videos\Holiday.mts"),
-                    );
-                    ui.label(
-                        egui::RichText::new("Parts are written next to it, numbered _000, _001, … and keep the same file type — an .mts stays .mts. Join them back together with “Join parts”.")
-                            .size(11.0)
-                            .color(pal.muted),
-                    );
-                } else if self.sp_mode == "join" {
-                    ui.label(egui::RichText::new("Parts to join, in order:").strong());
-                    if self.sp_join_files.is_empty() {
-                        ui.label(
-                            egui::RichText::new("No parts yet — type a part below and click Add part, or click “Find numbered parts”.")
-                                .size(11.0)
-                                .color(pal.muted),
-                        );
-                    }
-                    let files_snapshot = self.sp_join_files.clone();
-                    for (i, f) in files_snapshot.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(format!("{}. {}", i + 1, f));
-                            if ui.button("x").clicked() {
-                                remove_part = Some(i);
-                            }
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_join_input)
-                                .desired_width(340.0)
-                                .hint_text(r"D:\Videos\Holiday_000.mts"),
-                        );
-                        if ui.button("Add part").clicked() {
-                            add_part_clicked = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Find numbered parts").clicked() {
-                            find_parts_clicked = true;
-                        }
-                        if ui.button("Use selected queue file").clicked() {
-                            use_selected_clicked = true;
-                        }
-                        if ui.button("Clear list").clicked() {
-                            self.sp_join_files.clear();
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new("“Find numbered parts” looks in the same folder for files like Holiday_000.mts, Holiday_001.mts, … and lists them in order.")
-                            .size(11.0)
-                            .color(pal.muted),
-                    );
-                    ui.label(egui::RichText::new("Joined output file:").strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_output)
-                                .desired_width(340.0)
-                                .hint_text(r"D:\Videos\Holiday_joined.mts"),
-                        );
-                        container_combo(ui, &mut self.sp_output, "join_container");
-                    });
-                } else if self.sp_mode == "combine" {
-                    ui.label(egui::RichText::new("Picture (video) file:").strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_source)
-                                .desired_width(380.0)
-                                .hint_text(r"D:\Videos\Film_video.m2ts"),
-                        );
-                        if ui.button("Use selected queue file").clicked() {
-                            use_selected_clicked = true;
-                        }
-                    });
-                    ui.label(egui::RichText::new("Sound (audio) file:").strong());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.sp_audio)
-                            .desired_width(380.0)
-                            .hint_text(r"D:\Videos\Film_video_audio.ac3"),
-                    );
-                    ui.label(egui::RichText::new("Subtitle file (optional):").strong());
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.sp_subtitle)
-                            .desired_width(380.0)
-                            .hint_text(r"D:\Videos\Film_subtitle.sup"),
-                    );
-                    ui.label(
-                        egui::RichText::new("This puts a separate video file and sound file (and, if you add one, a subtitle file) into one file — the tsMuxer-style combine: for example matching _video, _audio and .sup tracks muxed back into one .mts/.mp4/.mkv.")
-                            .size(11.0)
-                            .color(pal.muted),
-                    );
-                    ui.label(egui::RichText::new("Combined output file:").strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_output)
-                                .desired_width(340.0)
-                                .hint_text(r"D:\Videos\Film_combined.mkv"),
-                        );
-                        container_combo(ui, &mut self.sp_output, "combine_container");
-                    });
-                    ui.label(
-                        egui::RichText::new("Tip: to change just the file type of one file (e.g. a camera .mts to .mkv) without re-encoding, queue it, open Export Settings, and choose MKV (Matroska) or MP4 with Quality = Stream Copy (No Re-encode).")
-                            .size(11.0)
-                            .color(pal.muted),
-                    );
-                } else if self.sp_mode == "demux" {
-                    ui.label(egui::RichText::new("File to take apart (demux):").strong());
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_source)
-                                .desired_width(380.0)
-                                .hint_text(r"D:\Videos\Holiday.mts"),
-                        );
-                        if ui.button("Use selected queue file").clicked() {
-                            use_selected_clicked = true;
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Read streams").clicked() {
-                            read_streams_clicked = true;
-                        }
-                        if !self.sp_streams.is_empty() {
-                            if ui.button("Select all").clicked() {
-                                select_all = Some(true);
-                            }
-                            if ui.button("Select none").clicked() {
-                                select_all = Some(false);
-                            }
-                        }
-                    });
-                    if !self.sp_streams.is_empty() {
-                        if self.sp_streams_source != self.sp_source.trim() {
-                            ui.label(
-                                egui::RichText::new("The list below is for another file — click Read streams again.")
-                                    .size(11.0)
-                                    .color(pal.link),
-                            );
-                        }
-                        let names = demux_output_paths(
-                            &self.sp_source,
-                            &self.sp_demux_dir,
-                            &self.sp_streams,
-                        );
-                        for i in 0..self.sp_streams.len() {
-                            let label = media_stream_label(&self.sp_streams[i]);
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.sp_streams[i].selected, label);
-                                if let Some(name) = names.get(i).filter(|n| !n.is_empty()) {
-                                    ui.label(
-                                        egui::RichText::new(file_name(name))
-                                            .size(10.5)
-                                            .color(pal.muted),
-                                    );
+                let lower_h = if iso_tab { 64.0 } else { 64.0 + 78.0 + 168.0 };
+                let body_h = (ui.available_height() - lower_h).max(180.0);
+                egui::Frame::none()
+                    .stroke(border)
+                    .rounding(3.0)
+                    .inner_margin(egui::Margin::same(6.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_min_height(body_h);
+                        ui.set_max_height(body_h);
+                        egui::ScrollArea::vertical()
+                            .id_source("mx_body")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.mx.tab {
+                                0 => {
+                                    // ---- Input tab ----
+                                    ui.label(egui::RichText::new("Input files:").color(pal.text));
+                                    ui.horizontal_top(|ui| {
+                                        let list_w = (ui.available_width() - SIDE_W - 14.0).max(240.0);
+                                        egui::Frame::none().stroke(border).fill(pal.panel).inner_margin(egui::Margin::same(4.0)).show(ui, |ui| {
+                                            ui.set_width(list_w - 8.0);
+                                            ui.set_height(96.0);
+                                            let ui = &mut ui.child_ui(ui.max_rect(), egui::Layout::top_down(egui::Align::Min));
+                                            egui::ScrollArea::vertical().id_source("mx_inputs").auto_shrink([false, false]).show(ui, |ui| {
+                                                if self.sp_mux_inputs.is_empty() {
+                                                    ui.label(egui::RichText::new("Click add to choose files, or drag files onto this window.").size(11.0).color(pal.muted));
+                                                }
+                                                for (i, input) in self.sp_mux_inputs.iter().enumerate() {
+                                                    let mut meta: Vec<String> = Vec::new();
+                                                    if input.duration_secs > 0.0 {
+                                                        meta.push(fmt_clock(input.duration_secs));
+                                                    }
+                                                    if input.size_bytes > 0 {
+                                                        meta.push(fmt_bytes(input.size_bytes));
+                                                    }
+                                                    let text = if meta.is_empty() { input.path.clone() } else { format!("{}    ({})", input.path, meta.join(", ")) };
+                                                    if ui.selectable_label(self.mx.sel_input == Some(i), egui::RichText::new(text).size(11.5)).clicked() {
+                                                        new_sel_input = Some(i);
+                                                    }
+                                                    if !input.error.is_empty() {
+                                                        ui.label(egui::RichText::new(format!("    {}", input.error)).size(10.5).color(pal.link));
+                                                    }
+                                                    if i == 0 {
+                                                        for p in &self.sp_join_files {
+                                                            ui.label(egui::RichText::new(format!("    + {}", p)).size(11.0).color(pal.muted));
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        ui.vertical(|ui| {
+                                            ui.set_width(SIDE_W);
+                                            let has = !self.sp_mux_inputs.is_empty();
+                                            act_add |= side_button(ui, "add", true, SIDE_W).clicked();
+                                            act_add_queue |= side_button(ui, "add from queue", !self.jobs.is_empty(), SIDE_W).clicked();
+                                            act_join |= side_button(ui, "join", has, SIDE_W).clicked();
+                                            ui.add_space(6.0);
+                                            act_remove_input |= side_button(ui, "remove", self.mx.sel_input.is_some(), SIDE_W).clicked();
+                                            act_scan |= side_button(ui, "scan tracks", has, SIDE_W).clicked();
+                                        });
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("File:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.sp_mux_input).desired_width((ui.available_width() - 2.0 * (SIDE_W * 0.5) - 20.0).max(160.0)).hint_text("Type or paste a file path"));
+                                        act_add_typed |= ui.add_sized([SIDE_W * 0.5, 20.0], egui::Button::new("add")).clicked();
+                                        act_join_typed |= ui.add_sized([SIDE_W * 0.5, 20.0], egui::Button::new("join")).clicked();
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new("Tracks:").color(pal.text));
+                                    ui.horizontal_top(|ui| {
+                                        let table_w = (ui.available_width() - SIDE_W - 14.0).max(300.0);
+                                        egui::Frame::none().stroke(border).fill(pal.panel).inner_margin(egui::Margin::same(4.0)).show(ui, |ui| {
+                                            let w = table_w - 8.0;
+                                            ui.set_width(w);
+                                            ui.set_height(138.0);
+                                            let ui = &mut ui.child_ui(ui.max_rect(), egui::Layout::top_down(egui::Align::Min));
+                                            let cols = [24.0, (w - 24.0) * 0.30, (w - 24.0) * 0.14, (w - 24.0) * 0.08];
+                                            let info_w = (w - cols.iter().sum::<f32>() - 8.0).max(60.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                table_cell(ui, cols[0], "", pal.muted, pal.header_bg, true);
+                                                table_cell(ui, cols[1], "source file", pal.muted, pal.header_bg, true);
+                                                table_cell(ui, cols[2], "codec", pal.muted, pal.header_bg, true);
+                                                table_cell(ui, cols[3], "lang", pal.muted, pal.header_bg, true);
+                                                table_cell(ui, info_w, "track info", pal.muted, pal.header_bg, true);
+                                            });
+                                            egui::ScrollArea::vertical().id_source("mx_tracks").auto_shrink([false, false]).show(ui, |ui| {
+                                                let sel_track = self.mx.sel_track;
+                                                for (i, input) in self.sp_mux_inputs.iter_mut().enumerate() {
+                                                    let name = file_name(&input.path);
+                                                    for (j, st) in input.streams.iter_mut().enumerate() {
+                                                        let selected = sel_track == Some((i, j));
+                                                        let fill = if selected { pal.selected_bg } else { Color32::TRANSPARENT };
+                                                        let color = if st.selected { pal.text } else { pal.muted };
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                                            ui.allocate_ui(Vec2::new(cols[0], 18.0), |ui| {
+                                                                ui.checkbox(&mut st.selected, "");
+                                                            });
+                                                            let mut clicked = false;
+                                                            clicked |= table_cell(ui, cols[1], &name, color, fill, false).clicked();
+                                                            clicked |= table_cell(ui, cols[2], &st.codec, color, fill, false).clicked();
+                                                            clicked |= table_cell(ui, cols[3], &st.language, color, fill, false).clicked();
+                                                            clicked |= table_cell(ui, info_w, &media_stream_label(st), color, fill, false).clicked();
+                                                            if clicked {
+                                                                new_sel_track = Some((i, j));
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        ui.vertical(|ui| {
+                                            ui.set_width(SIDE_W);
+                                            let has = self.mx.sel_track.is_some();
+                                            act_up |= side_button(ui, "up", has, SIDE_W).clicked();
+                                            act_down |= side_button(ui, "down", has, SIDE_W).clicked();
+                                            ui.add_space(6.0);
+                                            act_remove_track |= side_button(ui, "remove", has, SIDE_W).clicked();
+                                            act_remove_all |= side_button(ui, "remove all", !self.sp_mux_inputs.is_empty(), SIDE_W).clicked();
+                                        });
+                                    });
+                                    group_box(ui, "General track options", &pal, |ui| {
+                                        match self.mx.sel_track {
+                                            Some((i, j)) if i < self.sp_mux_inputs.len() && j < self.sp_mux_inputs[i].streams.len() => {
+                                                let st = &mut self.sp_mux_inputs[i].streams[j];
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Language:");
+                                                    ui.add(egui::TextEdit::singleline(&mut st.language).desired_width(50.0));
+                                                    ui.add_space(12.0);
+                                                    ui.label("Delay, ms:");
+                                                    ui.add(egui::DragValue::new(&mut st.delay_ms).clamp_range(-600000..=600000).speed(10.0));
+                                                    ui.add_space(12.0);
+                                                    ui.label(egui::RichText::new(media_stream_label(st)).size(11.0).color(pal.muted));
+                                                });
+                                            }
+                                            _ => {
+                                                ui.label(egui::RichText::new("Click a track to change its language or delay. Untick a track to leave it out.").size(11.0).color(pal.muted));
+                                            }
+                                        }
+                                    });
+                                }
+                                1 => {
+                                    // ---- General tab ----
+                                    let s = &mut self.mx.settings;
+                                    ui.columns(2, |cols| {
+                                        group_box(&mut cols[0], "Bitrate", &pal, |ui| {
+                                            ui.radio_value(&mut s.bitrate, muxer::BitrateMode::Vbr, "Mux VBR");
+                                            ui.radio_value(&mut s.bitrate, muxer::BitrateMode::RestrictedVbr, "Restricted VBR");
+                                            let restricted = s.bitrate == muxer::BitrateMode::RestrictedVbr;
+                                            ui.add_enabled_ui(restricted, |ui| {
+                                                labeled_number(ui, "Max bitrate, kbps", &mut s.max_kbps, 0.0..=200000.0);
+                                                labeled_number(ui, "Min bitrate, kbps", &mut s.min_kbps, 0.0..=200000.0);
+                                            });
+                                            ui.radio_value(&mut s.bitrate, muxer::BitrateMode::Cbr, "Mux CBR");
+                                            ui.add_enabled_ui(s.bitrate == muxer::BitrateMode::Cbr, |ui| {
+                                                labeled_number(ui, "Bitrate, kbps", &mut s.cbr_kbps, 0.0..=200000.0);
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("VBV Buffer size, ms");
+                                                ui.add(egui::DragValue::new(&mut s.vbv_ms).clamp_range(1..=10000));
+                                            });
+                                        });
+                                        group_box(&mut cols[1], "General", &pal, |ui| {
+                                            ui.checkbox(&mut s.hdmv_ts, "Generate HDMV compatible TS");
+                                            ui.checkbox(&mut s.open_folder_when_done, "Open the output folder when done");
+                                            ui.label(egui::RichText::new("Muxing copies every track unchanged: nothing is re-encoded, so quality stays the same and it is quick.").size(11.0).color(pal.muted));
+                                        });
+                                    });
+                                }
+                                2 => {
+                                    // ---- Blu-ray tab ----
+                                    let total = self.sp_mux_inputs.iter().map(|i| i.duration_secs).fold(0.0f32, f32::max);
+                                    let s = &mut self.mx.settings;
+                                    ui.columns(2, |cols| {
+                                        group_box(&mut cols[0], "Chapters", &pal, |ui| {
+                                            ui.radio_value(&mut s.chapters, muxer::ChapterMode::None, "No chapters");
+                                            ui.horizontal(|ui| {
+                                                ui.radio_value(&mut s.chapters, muxer::ChapterMode::Every, "Insert chapter every");
+                                                ui.add(egui::DragValue::new(&mut s.chapter_every_min).clamp_range(1..=600));
+                                                ui.label("minutes");
+                                            });
+                                            ui.radio_value(&mut s.chapters, muxer::ChapterMode::Custom, "Custom chapters list");
+                                            ui.label("Chapters:");
+                                            if s.chapters == muxer::ChapterMode::Custom {
+                                                ui.add(egui::TextEdit::multiline(&mut s.custom_chapters).desired_rows(8).desired_width(f32::INFINITY).hint_text("00:00:00.000\n00:05:00.000\n..."));
+                                            } else {
+                                                let times = muxer::chapter_times(s, total);
+                                                egui::Frame::none().stroke(border).fill(pal.panel).inner_margin(egui::Margin::same(4.0)).show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    egui::ScrollArea::vertical().id_source("mx_chapters").max_height(180.0).show(ui, |ui| {
+                                                        if times.is_empty() {
+                                                            ui.label(egui::RichText::new("(none)").color(pal.muted));
+                                                        }
+                                                        for t in times {
+                                                            ui.label(egui::RichText::new(muxer::fmt_clock(t, true)).size(11.5));
+                                                        }
+                                                    });
+                                                });
+                                            }
+                                        });
+                                        group_box(&mut cols[1], "Options", &pal, |ui| {
+                                            ui.checkbox(&mut s.force_v3, "Force BD-ROM V3 format");
+                                            ui.horizontal(|ui| {
+                                                ui.label("First MPLS file");
+                                                ui.add(egui::DragValue::new(&mut s.first_mpls).clamp_range(0..=1999));
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("First M2TS file");
+                                                ui.add(egui::DragValue::new(&mut s.first_m2ts).clamp_range(0..=99999));
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Start mux time");
+                                                ui.add(egui::TextEdit::singleline(&mut s.start_time).desired_width(110.0));
+                                            });
+                                            ui.label(egui::RichText::new("Chapters and these options are used for Blu-ray, AVCHD and M2TS outputs (chapters also for MKV).").size(11.0).color(pal.muted));
+                                        });
+                                    });
+                                }
+                                3 => {
+                                    // ---- Split & cut tab ----
+                                    let s = &mut self.mx.settings;
+                                    group_box(ui, "Splitting", &pal, |ui| {
+                                        ui.radio_value(&mut s.split, muxer::SplitMode::None, "No split");
+                                        ui.horizontal(|ui| {
+                                            ui.radio_value(&mut s.split, muxer::SplitMode::Duration, "Split by duration every");
+                                            ui.add(egui::DragValue::new(&mut s.split_secs).clamp_range(1..=86400));
+                                            ui.label("sec");
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.radio_value(&mut s.split, muxer::SplitMode::Size, "Split by size every");
+                                            ui.add(egui::DragValue::new(&mut s.split_size).clamp_range(0.001..=10000.0).speed(0.05).max_decimals(3));
+                                            egui::ComboBox::from_id_source("mx_split_unit").width(60.0).selected_text(if s.split_gb { "GB" } else { "MB" }).show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut s.split_gb, true, "GB");
+                                                ui.selectable_value(&mut s.split_gb, false, "MB");
+                                            });
+                                        });
+                                        ui.radio_value(&mut s.split, muxer::SplitMode::Chapters, "Split at chapters");
+                                    });
+                                    group_box(ui, "Cutting", &pal, |ui| {
+                                        ui.checkbox(&mut s.cut_enabled, "Enable cutting");
+                                        ui.add_enabled_ui(s.cut_enabled, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized([40.0, 18.0], egui::Label::new("Start"));
+                                                ui.add(egui::TextEdit::singleline(&mut s.cut_start).desired_width(110.0));
+                                                ui.label("(h:mm:ss.ms)");
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized([40.0, 18.0], egui::Label::new("End"));
+                                                ui.add(egui::TextEdit::singleline(&mut s.cut_end).desired_width(110.0));
+                                                ui.label("(h:mm:ss.ms)");
+                                            });
+                                        });
+                                    });
+                                }
+                                4 => {
+                                    // ---- Subtitles tab ----
+                                    let s = &mut self.mx.settings;
+                                    group_box(ui, "Default text based subtitles font", &pal, |ui| {
+                                        egui::Grid::new("mx_sub_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                                            ui.label("Name:");
+                                            ui.add(egui::TextEdit::singleline(&mut s.sub_font).desired_width(240.0));
+                                            ui.end_row();
+                                            ui.label("Size:");
+                                            ui.add(egui::DragValue::new(&mut s.sub_size).clamp_range(8..=300));
+                                            ui.end_row();
+                                            ui.label("Color:");
+                                            ui.add(egui::TextEdit::singleline(&mut s.sub_color).desired_width(120.0));
+                                            ui.end_row();
+                                            ui.label("Additional border, pixels:");
+                                            ui.add(egui::DragValue::new(&mut s.sub_border).clamp_range(0..=50));
+                                            ui.end_row();
+                                            ui.label("Line spacing:");
+                                            ui.add(egui::DragValue::new(&mut s.sub_line_spacing).clamp_range(0.5..=3.0).speed(0.05).max_decimals(2));
+                                            ui.end_row();
+                                            ui.label("Fade in/out animation:");
+                                            egui::ComboBox::from_id_source("mx_fade").width(120.0).selected_text(s.sub_fade.clone()).show_ui(ui, |ui| {
+                                                for f in ["None", "Fast", "Normal", "Slow"] {
+                                                    ui.selectable_value(&mut s.sub_fade, f.to_string(), f);
+                                                }
+                                            });
+                                            ui.end_row();
+                                        });
+                                    });
+                                    group_box(ui, "Vertical position", &pal, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Bottom of screen - bottom offset, pixels:");
+                                            ui.add(egui::DragValue::new(&mut s.sub_bottom).clamp_range(0..=500));
+                                        });
+                                    });
+                                    ui.label(egui::RichText::new("These settings are used when tsMuxeR turns text (.srt) subtitles into Blu-ray picture subtitles. With ffmpeg, text subtitles are copied unchanged.").size(11.0).color(pal.muted));
+                                }
+                                5 => {
+                                    // ---- About tab ----
+                                    ui.label(egui::RichText::new("ChimeraCraft Muxer").size(15.0).strong().color(pal.text));
+                                    ui.add_space(4.0);
+                                    ui.label("Puts video, sound and subtitle tracks from several files together into one file, splits and cuts files, joins parts back together and takes files apart into their tracks. Every track is copied as it is, so nothing loses quality.");
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new("Outputs").strong());
+                                    ui.label("- TS, M2TS and MKV files, and Demux (each track to its own file): made with ffmpeg, or with tsMuxeR when it is installed.");
+                                    ui.label("- Blu-ray ISO, Blu-ray folder and AVCHD folder: made with tsMuxeR. Burning is done by DiscCraft.");
+                                    ui.add_space(6.0);
+                                    ui.label(egui::RichText::new("On this computer").strong());
+                                    ui.label(match &self.mx.tsmuxer {
+                                        Some(p) => format!("- tsMuxeR: found ({})", p.display()),
+                                        None => "- tsMuxeR: not found (put tsMuxeR next to ChimeraCraft, install it, or set TSMUXER_PATH)".to_string(),
+                                    });
+                                    ui.label(if self.ffmpeg_available { "- ffmpeg: found" } else { "- ffmpeg: not found (Help > Install FFmpeg)" });
+                                }
+                                _ => {
+                                    // ---- BDMV folder -> ISO tab ----
+                                    ui.label(egui::RichText::new("Turn a finished Blu-ray folder (BDMV, and CERTIFICATE if present) into a disc image, then burn it. Menus and every stream are kept exactly as they are - nothing is muxed again. ChimeraCraft prepares the job and DiscCraft builds and burns the ISO.").size(11.5).color(pal.muted));
+                                    ui.add_space(6.0);
+                                    let field_w = (ui.available_width() - 160.0 - 120.0).max(240.0);
+                                    egui::Grid::new("mx_iso_grid").num_columns(3).spacing([10.0, 8.0]).show(ui, |ui| {
+                                        ui.label("BDMV folder:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.mx.iso.folder).desired_width(field_w));
+                                        act_iso_browse |= ui.add_sized([96.0, 20.0], egui::Button::new("Browse...")).clicked();
+                                        ui.end_row();
+                                        ui.label("Output ISO:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.mx.iso.output).desired_width(field_w).hint_text("next to the folder, as <folder>.iso"));
+                                        ui.label("");
+                                        ui.end_row();
+                                        ui.label("Disc type:");
+                                        let cur = muxer::DISC_TYPES[self.mx.iso.disc.min(muxer::DISC_TYPES.len() - 1)].0;
+                                        egui::ComboBox::from_id_source("mx_iso_disc").width(field_w).selected_text(cur).show_ui(ui, |ui| {
+                                            for (i, d) in muxer::DISC_TYPES.iter().enumerate() {
+                                                ui.selectable_value(&mut self.mx.iso.disc, i, d.0);
+                                            }
+                                        });
+                                        ui.label("");
+                                        ui.end_row();
+                                        ui.label("Disc label (optional):");
+                                        ui.add(egui::TextEdit::singleline(&mut self.mx.iso.label).desired_width(field_w));
+                                        ui.label("");
+                                        ui.end_row();
+                                    });
+                                    let (_, sectors, layers) = muxer::DISC_TYPES[self.mx.iso.disc.min(muxer::DISC_TYPES.len() - 1)];
+                                    let breaks = muxer::layer_breaks(sectors, layers);
+                                    ui.label(if breaks.is_empty() {
+                                        "Single-layer disc: no layer break.".to_string()
+                                    } else {
+                                        format!("Calculated layer break(s): {}", breaks.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", "))
+                                    });
+                                    ui.add_space(6.0);
+                                    act_iso_build |= ui.add_sized([220.0, 26.0], egui::Button::new("Build ISO")).clicked();
+                                    if !self.mx.iso.status.is_empty() {
+                                        ui.label(egui::RichText::new(&self.mx.iso.status).size(11.5));
+                                    }
                                 }
                             });
-                        }
-                        ui.label(egui::RichText::new("Folder for the extracted files:").strong());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.sp_demux_dir)
-                                .desired_width(380.0)
-                                .hint_text(r"D:\Videos"),
-                        );
-                        ui.label(
-                            egui::RichText::new("Each ticked track becomes its own file, named after the source: picture as .h264/.h265/.m2v, each sound track as .ac3/.aac/..., subtitles as .sup/.srt. Nothing is re-encoded.")
-                                .size(11.0)
-                                .color(pal.muted),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Click Read streams to list the picture, sound and subtitle tracks inside the file. Demuxing copies each track out unchanged (it needs ffmpeg).")
-                                .size(11.0)
-                                .color(pal.muted),
-                        );
-                    }
-                }
+                    });
 
-                ui.separator();
-                if self.sp_running || self.sp_progress > 0.0 {
-                    ui.add(egui::ProgressBar::new(self.sp_progress).desired_width(540.0));
+                if !iso_tab {
+                    // ---- Output ----
+                    group_box(ui, "Output", &pal, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for m in muxer::OutMode::ALL {
+                                if ui.radio_value(&mut self.mx.out_mode, m, m.label()).changed() {
+                                    // handled after the window (ending fix-up)
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_sized([64.0, 20.0], egui::Label::new(self.mx.out_mode.field_label()));
+                            ui.add(egui::TextEdit::singleline(&mut self.sp_output).desired_width((ui.available_width() - SIDE_W - 10.0).max(160.0)));
+                            act_browse_out |= ui.add_sized([SIDE_W, 20.0], egui::Button::new("Browse")).clicked();
+                        });
+                    });
+                    // ---- Meta file ----
+                    group_box(ui, "Meta file", &pal, |ui| {
+                        ui.checkbox(&mut self.mx.settings.meta_auto, "Build the meta file from the settings");
+                        let auto = self.mx.settings.meta_auto;
+                        egui::ScrollArea::vertical().id_source("mx_meta").max_height(104.0).show(ui, |ui| {
+                            // Readable either way; editable only when the
+                            // settings are not building it.
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.mx.settings.meta_text)
+                                    .font(egui::TextStyle::Monospace)
+                                    .interactive(!auto)
+                                    .desired_rows(6)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    });
                 }
-                if !self.sp_status.is_empty() {
-                    ui.label(
-                        egui::RichText::new(&self.sp_status)
-                            .size(11.5)
-                            .color(pal.text),
-                    );
-                }
-                if self.ffmpeg_available {
-                    ui.label(
-                        egui::RichText::new("ffmpeg was found on this computer, so splitting, muxing and demuxing work for MP4, MKV, MTS, M2TS, MPG and more.")
-                            .size(10.5)
-                            .color(pal.muted),
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new("ffmpeg was not found: MTS/M2TS files can still be split and joined here, but combining and taking files apart need ffmpeg.")
-                            .size(10.5)
-                            .color(pal.muted),
-                    );
-                }
-                ui.add_space(6.0);
+                // ---- progress / status ----
                 ui.horizontal(|ui| {
-                    let start_label = match self.sp_mode.as_str() {
-                        "mux" => "Mux (start)",
-                        "join" => "Join parts into one file",
-                        "combine" => "Combine into one file",
-                        "demux" => "Extract streams",
-                        _ => "Split file",
-                    };
-                    let btn = egui::Button::new(start_label).fill(pal.button_bg).stroke(Stroke::new(1.0, pal.border));
-                    if ui.add_enabled(!self.sp_running, btn).clicked() {
-                        start_clicked = true;
+                    if self.sp_running || self.sp_progress > 0.0 {
+                        ui.add(egui::ProgressBar::new(self.sp_progress).desired_width(220.0).show_percentage());
                     }
-                    if ui.button("Close").clicked() {
-                        close_clicked = true;
+                    if !self.sp_status.is_empty() {
+                        ui.label(egui::RichText::new(&self.sp_status).size(11.0).color(pal.text));
                     }
                 });
+                // ---- bottom bar ----
+                ui.horizontal(|ui| {
+                    let (native, english) = i18n::language_name(&self.gui_lang);
+                    let lang_label = if native == english { english.to_string() } else { format!("{} ({})", native, english) };
+                    ui.menu_button(format!("{}  \u{25BE}", lang_label), |ui| self.language_picker(ui));
+                    ui.add_space(16.0);
+                    let busy = self.sp_running;
+                    if !iso_tab {
+                        act_start |= ui.add_enabled(!busy, egui::Button::new("Start muxing").min_size(Vec2::new(120.0, 22.0))).clicked();
+                    }
+                    if !iso_tab {
+                        act_queue_add |= ui.add(egui::Button::new("Add to queue").min_size(Vec2::new(96.0, 22.0))).clicked();
+                    }
+                    if ui.add(egui::Button::new(format!("Queue ({})...", self.mx.queue.len())).min_size(Vec2::new(86.0, 22.0))).clicked() {
+                        self.mx.queue_open = !self.mx.queue_open;
+                    }
+                    if !iso_tab {
+                        act_scan |= ui.add_enabled(!self.sp_mux_inputs.is_empty(), egui::Button::new("Scan").min_size(Vec2::new(64.0, 22.0))).clicked();
+                        act_save_meta |= ui.add(egui::Button::new("Save meta file").min_size(Vec2::new(110.0, 22.0))).clicked();
+                        act_open_meta |= ui.add(egui::Button::new("Open meta file").min_size(Vec2::new(110.0, 22.0))).clicked();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        act_close |= ui.add(egui::Button::new("Close").min_size(Vec2::new(64.0, 22.0))).clicked();
+                    });
                 });
             });
 
-        self.splitter_open = open && !close_clicked;
-        if let Some(sel) = select_all {
-            for s in &mut self.sp_streams {
-                s.selected = sel;
-            }
-        }
-        if read_streams_clicked {
-            let src = self.sp_source.trim().to_string();
-            let probe = self.ffprobe_path.clone().unwrap_or_default();
-            let ff = self.ffmpeg_path.clone().unwrap_or_default();
-            match probe_streams(&src, &probe, &ff) {
-                Ok(streams) => {
-                    let n = streams.len();
-                    self.sp_streams = streams;
-                    self.sp_streams_source = src.clone();
-                    if self.sp_demux_dir.trim().is_empty() {
-                        self.sp_demux_dir = Path::new(&src)
-                            .parent()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .unwrap_or_default();
+        // ---- the Muxer queue ----
+        if self.mx.queue_open {
+            let mut qopen = true;
+            let mut remove_q: Option<usize> = None;
+            let mut clear_q = false;
+            let mut run_q = false;
+            egui::Window::new("Muxer queue")
+                .open(&mut qopen)
+                .default_size(Vec2::new(520.0, 260.0))
+                .resizable(true)
+                .show(ctx, |ui| {
+                    if self.mx.queue.is_empty() {
+                        ui.label(egui::RichText::new("Nothing queued. Set up a mux and click Add to queue; Start muxing then runs the queue in order.").size(11.0).color(pal.muted));
                     }
-                    self.sp_status = format!("Found {} track(s) in {}.", n, file_name(&src));
-                }
-                Err(e) => {
-                    self.sp_status = e;
-                    self.sp_streams.clear();
-                    self.sp_streams_source.clear();
-                }
-            }
-        }
-        if let Some(i) = remove_part {
-            if i < self.sp_join_files.len() {
-                self.sp_join_files.remove(i);
-            }
-        }
-        if add_part_clicked {
-            let p = self.sp_join_input.trim().to_string();
-            if !p.is_empty() && !self.sp_join_files.iter().any(|f| f == &p) {
-                if self.sp_join_files.is_empty() && self.sp_output.trim().is_empty() {
-                    self.sp_output = joined_output_path(&p);
-                }
-                self.sp_join_files.push(p);
-                self.sp_join_input.clear();
-            }
-        }
-        if find_parts_clicked {
-            let target = if !self.sp_join_input.trim().is_empty() {
-                self.sp_join_input.trim().to_string()
-            } else {
-                self.sp_join_files.first().cloned().unwrap_or_default()
-            };
-            if target.is_empty() {
-                self.sp_status = "Type a part file name first (for example Holiday_000.mts), then click Find numbered parts.".into();
-            } else {
-                let parts = find_numbered_parts(&target);
-                if parts.len() >= 2 {
-                    if self.sp_output.trim().is_empty() {
-                        self.sp_output = joined_output_path(&parts[0]);
+                    for (i, t) in self.mx.queue.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{}. {}", i + 1, t.label()));
+                            if ui.small_button("remove").clicked() {
+                                remove_q = Some(i);
+                            }
+                        });
                     }
-                    self.sp_join_files = parts;
-                    self.sp_status = format!(
-                        "Found {} numbered part(s) in order.",
-                        self.sp_join_files.len()
-                    );
-                } else {
-                    self.sp_status = format!(
-                        "No numbered parts found like {} (looking for names like Holiday_000.mts in the same folder).",
-                        file_name(&target)
-                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        run_q |= ui.add_enabled(!self.mx.queue.is_empty() && !self.sp_running, egui::Button::new("Run queue")).clicked();
+                        clear_q |= ui.add_enabled(!self.mx.queue.is_empty(), egui::Button::new("Clear")).clicked();
+                    });
+                });
+            if let Some(i) = remove_q {
+                self.mx.queue.remove(i);
+            }
+            if clear_q {
+                self.mx.queue.clear();
+            }
+            if run_q {
+                self.mx_start();
+            }
+            self.mx.queue_open = qopen;
+        }
+
+        // ---- actions ----
+        if let Some(i) = new_sel_input {
+            self.mx.sel_input = Some(i);
+        }
+        if let Some(t) = new_sel_track {
+            self.mx.sel_track = Some(t);
+        }
+        if act_add {
+            self.open_browse(4);
+        }
+        if act_add_queue {
+            self.add_mux_from_queue();
+            self.mx_after_inputs_changed();
+        }
+        if act_add_typed {
+            let p = self.sp_mux_input.trim().trim_matches('"').to_string();
+            if !p.is_empty() {
+                self.add_mux_input(p);
+                self.sp_mux_input.clear();
+                self.mx_after_inputs_changed();
+            }
+        }
+        if act_join {
+            self.open_browse(6);
+        }
+        if act_join_typed {
+            let p = self.sp_mux_input.clone();
+            self.mx_join_file(p);
+            self.sp_mux_input.clear();
+        }
+        if act_remove_input {
+            if let Some(i) = self.mx.sel_input.take() {
+                if i < self.sp_mux_inputs.len() {
+                    self.sp_mux_inputs.remove(i);
+                    if i == 0 {
+                        self.sp_join_files.clear();
+                    }
+                }
+                self.mx_after_inputs_changed();
+            }
+        }
+        if act_scan {
+            for i in 0..self.sp_mux_inputs.len() {
+                self.probe_mux_input(i);
+            }
+        }
+        if let Some((i, j)) = self.mx.sel_track {
+            if i < self.sp_mux_inputs.len() && j < self.sp_mux_inputs[i].streams.len() {
+                let n = self.sp_mux_inputs[i].streams.len();
+                if act_up && j > 0 {
+                    self.sp_mux_inputs[i].streams.swap(j, j - 1);
+                    self.mx.sel_track = Some((i, j - 1));
+                } else if act_down && j + 1 < n {
+                    self.sp_mux_inputs[i].streams.swap(j, j + 1);
+                    self.mx.sel_track = Some((i, j + 1));
+                } else if act_remove_track {
+                    self.sp_mux_inputs[i].streams.remove(j);
+                    self.mx.sel_track = None;
                 }
             }
         }
-        if use_selected_clicked {
-            self.splitter_use_selected();
+        if act_remove_all {
+            self.sp_mux_inputs.clear();
+            self.sp_join_files.clear();
+            self.mx.sel_input = None;
+            self.mx.sel_track = None;
         }
-        if start_clicked {
-            self.start_splitter();
+        if act_browse_out {
+            self.open_browse(5);
         }
+        if act_iso_browse {
+            self.open_browse(7);
+        }
+        if act_iso_build {
+            self.mx_build_iso();
+        }
+        if act_save_meta {
+            self.mx_save_meta();
+        }
+        if act_open_meta {
+            self.mx_open_meta();
+        }
+        if act_queue_add {
+            match self.mx_build_task() {
+                Ok(task) => {
+                    self.sp_status = format!("Added to the queue: {}", task.label());
+                    self.mx.queue.push(task);
+                }
+                Err(e) => self.sp_status = e,
+            }
+        }
+        if act_start {
+            self.mx_start();
+        }
+        self.mx_fix_output_ext();
+        self.splitter_open = open && !act_close;
     }
 }
 
@@ -14159,6 +14782,7 @@ mod tests {
             language: lang.into(),
             selected: true,
             delay_ms: delay,
+            track_id: 0,
         }
     }
 
@@ -14323,6 +14947,70 @@ mod tests {
     }
 
     #[test]
+    fn real_ffmpeg_muxer_window_mux_with_cut_and_pids() {
+        // Skips (passes) without ffmpeg. With it: a camera-style .mts is
+        // probed (tracks get their PIDs for the tsMuxeR meta file), then
+        // muxed to MKV with the Split & cut tab's cut (2 s .. 6 s).
+        let Some(ff) = find_tool("ffmpeg") else { return };
+        let probe = find_tool("ffprobe").unwrap_or_default();
+        let dir = std::env::temp_dir();
+        let src = dir.join(format!("media_encoder_mxcut_{}.mts", std::process::id()));
+        let out = dir.join(format!("media_encoder_mxcut_{}.mkv", std::process::id()));
+        let made = std::process::Command::new(&ff)
+            .args([
+                "-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25:duration=10",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25",
+                "-c:a", "ac3", "-ar", "48000",
+            ])
+            .arg(&src)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let src_s = src.to_string_lossy().to_string();
+        let streams = probe_streams(&src_s, &probe, &ff).expect("streams");
+        if !probe.is_empty() {
+            // ffmpeg's own .mts files put video on PID 0x100, audio on 0x101.
+            assert!(streams.iter().any(|s| s.kind == "video" && s.track_id == 0x100), "{:?}", streams);
+            assert!(streams.iter().any(|s| s.kind == "audio" && s.track_id == 0x101), "{:?}", streams);
+        }
+        let input = MuxInput { path: src_s.clone(), streams, duration_secs: 10.0, size_bytes: 0, error: String::new() };
+        let job = SplitterJob {
+            mode: "mux".into(),
+            source: src_s.clone(),
+            audio: String::new(),
+            subtitle: String::new(),
+            files: Vec::new(),
+            output: out.to_string_lossy().to_string(),
+            split_by: "none".into(),
+            segment_secs: 0.0,
+            parts: 1,
+            size_mb: 1,
+            streams: Vec::new(),
+            mux_inputs: vec![input],
+            chapters: String::new(),
+            cut: Some((2.0, 6.0)),
+        };
+        let (tx, rx) = mpsc::channel();
+        run_splitter_job(job, ff.clone(), probe.clone(), tx);
+        let done = rx.try_iter().find_map(|m| match m {
+            SplitMsg::Done(ok, msg) => Some((ok, msg)),
+            _ => None,
+        });
+        let (ok, msg) = done.expect("finished");
+        assert!(ok, "{}", msg);
+        let d = probe_duration_secs(&out.to_string_lossy(), &probe);
+        assert!(d > 3.0 && d < 5.5, "cut length {}", d);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
     fn real_ffmpeg_split_join_combine_mts_end_to_end() {
         // Skips (passes) when ffmpeg is not on this machine; where it
         // is, this drives the real splitter/muxer (run_splitter_job):
@@ -14384,6 +15072,7 @@ mod tests {
             streams: Vec::new(),
             mux_inputs: Vec::new(),
             chapters: String::new(),
+            cut: None,
         });
         assert!(ok, "split failed: {}", msg);
         let parts = collect_named_parts(&base);
@@ -14405,6 +15094,7 @@ mod tests {
             streams: Vec::new(),
             mux_inputs: Vec::new(),
             chapters: String::new(),
+            cut: None,
         });
         assert!(ok2, "join failed: {}", msg2);
         assert!(joined_p.is_file());
@@ -14438,6 +15128,7 @@ mod tests {
             streams: Vec::new(),
             mux_inputs: Vec::new(),
             chapters: String::new(),
+            cut: None,
         });
         assert!(ok3, "combine failed: {}", msg3);
         if !probe.is_empty() {
@@ -14479,6 +15170,7 @@ mod tests {
                 },
             ],
             chapters: String::new(),
+            cut: None,
         });
         assert!(ok5, "mux failed: {}", msg5);
         if !probe.is_empty() {
@@ -14512,6 +15204,7 @@ mod tests {
             streams: streams.clone(),
             mux_inputs: Vec::new(),
             chapters: String::new(),
+            cut: None,
         });
         assert!(ok4, "demux failed: {}", msg4);
         let extracted: Vec<std::path::PathBuf> = std::fs::read_dir(&demux_dir)

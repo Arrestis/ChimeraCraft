@@ -52,7 +52,7 @@ on:
       tag:
         description: "Release tag to create, e.g. v0.1.0"
         required: true
-        default: "v0.8.0"
+        default: "v0.9.0"
 
 permissions:
   contents: write
@@ -488,6 +488,8 @@ jobs:
           ## ChimeraCraft downloads
 
           **New in this version:**
+          - New Muxer window laid out like the tsMuxeR GUI, in ChimeraCraft's blue: Input, General, Blu-ray, Split & cut, Subtitles, About and BDMV folder -> ISO tabs, Output choices (TS / M2TS / MKV, Blu-ray ISO or folder, AVCHD folder, Demux), a live meta file, and Start muxing / Add to queue / Queue / Scan / Save and Open meta file. It runs tsMuxeR when installed, otherwise ffmpeg (stream copy).
+          - No button or table crosses a panel frame any more: everything sits inside its panel's border.
           - Video preview while encoding: the Encoding panel shows a live picture of the video at the point the encode has reached, and "Larger preview" opens it in its own window.
           - Closing ChimeraCraft now also stops any conversion it was running.
           - The program icon no longer loses its picture: the Windows title bar, taskbar and Alt+Tab icons are set from the icon inside the .exe and restored if anything resets them, the icon file uses the Windows-recommended layout (bitmap small sizes, PNG only at 256), and on Linux the window now matches its menu entry so the dock shows the picture too.

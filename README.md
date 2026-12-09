@@ -3,6 +3,35 @@
 A desktop media encoder for converting audio and video: queue files, pick a
 preset, set the output, and press start.
 
+## What's new in 0.9.0
+
+- **New Muxer window, laid out like the tsMuxeR GUI** (Muxer button in
+  the Queue toolbar), in ChimeraCraft's blue instead of grey. Tabs:
+  **Input** (input files with add / add from queue / join / remove /
+  scan, and a tracks table with tick boxes, source file, codec, language
+  and track info, plus up / down / remove / remove all and per-track
+  language and delay), **General** (Mux VBR / restricted VBR / CBR, VBV
+  buffer), **Blu-ray** (chapters every N minutes or a custom list, first
+  MPLS/M2TS number, start time, BD-ROM V3), **Split & cut** (split by
+  duration or size, cut start/end), **Subtitles** (font, size, colour,
+  border, line spacing, fade, bottom offset), **About** and **BDMV folder
+  -> ISO** (prepares the disc image job and hands it to DiscCraft).
+  Underneath: **Output** (TS / M2TS / MKV muxing, Blu-ray ISO, Blu-ray
+  folder, AVCHD folder, Demux) with file name and Browse; the **Meta
+  file** built live from the settings (or edited by hand); and Start
+  muxing, Add to queue, Queue (n)..., Scan, Save meta file and Open meta
+  file. Files dropped on the window become inputs.
+- **Runs with tsMuxeR or ffmpeg**: when tsMuxeR is installed (next to
+  ChimeraCraft, in Program Files, on PATH or via `TSMUXER_PATH`) the
+  window runs it with the meta file, for every output including Blu-ray
+  and AVCHD discs. Without it, TS/M2TS/MKV muxing, splitting, cutting,
+  joining and demuxing run through ffmpeg (stream copy, nothing
+  re-encoded); tracks keep their real PIDs / track numbers in the meta
+  file.
+- **Nothing crosses a panel frame**: every panel's toolbar, table and
+  text now sits a few pixels inside its frame instead of touching or
+  overlapping the frame and tab-strip lines.
+
 ## What's new in 0.8.0
 
 - **Video preview while encoding**: the Encoding panel shows a live
