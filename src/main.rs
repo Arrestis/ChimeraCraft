@@ -653,6 +653,117 @@ enum SearchMsg {
     Failed(String),
 }
 
+/// One finished Browse-window folder scan, sent back from the
+/// background thread. `gen` identifies the request it belongs to so a
+/// slow scan of a folder the person has already left can be ignored.
+struct BrowseMsg {
+    gen: u64,
+    folders: Vec<PathBuf>,
+    files: Vec<FoundFile>,
+    error: String,
+    truncated: bool,
+}
+
+/// Most entries the Browse scan will look at in one folder. Folders
+/// with more than this (a drive root, a downloads dump) still open
+/// instantly — the scan just stops and says so in the window.
+const MAX_BROWSE_SCAN: usize = 10_000;
+
+/// Scan one folder for the Browse window. Runs on a background thread
+/// (see `refresh_browse_listing`), so a slow, huge or network folder
+/// can never freeze the screen. The name filter is deliberately NOT
+/// applied here — the window filters by name itself each frame, so
+/// typing in the filter box never triggers another disk scan.
+fn scan_browse_folder(current: String, kind: usize, gen: u64) -> BrowseMsg {
+    let done = |folders, files, error, truncated| BrowseMsg {
+        gen,
+        folders,
+        files,
+        error,
+        truncated,
+    };
+    if current.trim().is_empty() {
+        // "This PC" drives view.
+        return done(list_drives(), Vec::new(), String::new(), false);
+    }
+    let root = PathBuf::from(current.trim());
+    if !root.is_dir() {
+        return done(
+            Vec::new(),
+            Vec::new(),
+            format!(
+                "That folder does not exist or can't be opened: {}",
+                root.to_string_lossy()
+            ),
+            false,
+        );
+    }
+    let entries = match std::fs::read_dir(&root) {
+        Ok(e) => e,
+        Err(err) => {
+            return done(
+                Vec::new(),
+                Vec::new(),
+                format!("Couldn't open that folder: {}", err),
+                false,
+            );
+        }
+    };
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<FoundFile> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    for entry in entries.flatten() {
+        scanned += 1;
+        if scanned > MAX_BROWSE_SCAN {
+            truncated = true;
+            break;
+        }
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // DirEntry::file_type comes from the directory listing itself,
+        // so classifying an entry costs no extra disk access. The old
+        // code called path.is_dir()/is_file() per entry, one stat()
+        // each (following links), which is what made big folders lag.
+        // Only links need the follow-up check.
+        let ft = entry.file_type().ok();
+        let is_dir = match ft {
+            Some(ft) if ft.is_dir() => true,
+            Some(ft) if ft.is_file() => false,
+            _ => path.is_dir(),
+        };
+        if is_dir {
+            folders.push(path);
+        } else if kind_matches(&path, kind) {
+            let (size, modified) = match entry.metadata() {
+                Ok(md) => (
+                    md.len(),
+                    md.modified().map(fmt_modified).unwrap_or_default(),
+                ),
+                Err(_) => (0, String::new()),
+            };
+            files.push(FoundFile {
+                folder: root.to_string_lossy().to_string(),
+                path,
+                name,
+                size,
+                modified,
+            });
+        }
+    }
+    let by_name = |a: &PathBuf, b: &PathBuf| {
+        a.file_name()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .cmp(&b.file_name().map(|s| s.to_string_lossy().to_lowercase()))
+    };
+    folders.sort_by(by_name);
+    files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    done(folders, files, String::new(), truncated)
+}
+
 const SEARCH_KINDS: [&str; 5] = [
     "All media files",
     "Video only",
@@ -769,15 +880,28 @@ fn fmt_modified(t: SystemTime) -> String {
     )
 }
 
+// Windows logical-drive bitmask, answered by the OS from its own
+// table without touching any drive.
+#[cfg(target_os = "windows")]
+extern "system" {
+    fn GetLogicalDrives() -> u32;
+}
+
 /// Drives on this computer (Windows: C:\, D:\, ...), for the "This PC" view.
+///
+/// Uses the `GetLogicalDrives` bitmask on Windows. The old version
+/// probed every letter A:..Z: with `exists()` — touching an empty
+/// card reader, a floppy drive or a disconnected network drive that
+/// way can stall for many seconds, and because the Browse window
+/// called this on every frame the whole app looked frozen.
 fn list_drives() -> Vec<PathBuf> {
     #[cfg(target_os = "windows")]
     {
+        let mask = unsafe { GetLogicalDrives() };
         let mut drives = Vec::new();
-        for letter in b'A'..=b'Z' {
-            let p = PathBuf::from(format!("{}:\\", letter as char));
-            if p.exists() {
-                drives.push(p);
+        for (i, letter) in (b'A'..=b'Z').enumerate() {
+            if mask & (1u32 << i) != 0 {
+                drives.push(PathBuf::from(format!("{}:\\", letter as char)));
             }
         }
         if drives.is_empty() {
@@ -787,6 +911,24 @@ fn list_drives() -> Vec<PathBuf> {
     }
     #[allow(unreachable_code)]
     vec![home_dir()]
+}
+
+/// Quick folders offered in the Browse window, computed once when the
+/// window opens (the old code re-checked each folder with `is_dir()`
+/// on every frame).
+fn browse_quick_folders() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for name in ["Home", "Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"] {
+        let path = if name == "Home" {
+            home_dir()
+        } else {
+            special_folder(name)
+        };
+        if path.is_dir() {
+            out.push((name.to_string(), path.to_string_lossy().to_string()));
+        }
+    }
+    out
 }
 
 /// Ancestor chain of a folder, root first, e.g. [C:\, C:\Videos, C:\Videos\Clips].
@@ -1698,6 +1840,18 @@ struct App {
     browse_error: String,
     browse_back: Vec<String>,
     browse_forward: Vec<String>,
+    // Folder scans run on a background thread and land here; the
+    // screen thread never reads a folder itself (that was the freeze:
+    // clicking Browse read the folder synchronously, and a slow or
+    // network folder stalled the whole window).
+    browse_rx: Option<mpsc::Receiver<BrowseMsg>>,
+    browse_gen: u64,
+    browse_loading: bool,
+    browse_truncated: bool,
+    // Drives and quick folders, worked out once when Browse opens
+    // instead of probing the disk on every frame.
+    browse_drives: Vec<PathBuf>,
+    browse_quick: Vec<(String, String)>,
 
     // splitter / muxer (stream-copy tools for existing files)
     splitter_open: bool,
@@ -1961,6 +2115,12 @@ impl App {
             browse_error: String::new(),
             browse_back: Vec::new(),
             browse_forward: Vec::new(),
+            browse_rx: None,
+            browse_gen: 0,
+            browse_loading: false,
+            browse_truncated: false,
+            browse_drives: Vec::new(),
+            browse_quick: Vec::new(),
             splitter_open: false,
             sp_mode: "mux".into(),
             sp_source: String::new(),
@@ -3211,69 +3371,66 @@ impl App {
     }
 
     // ---------- traditional open-folder browser ----------
+    /// Work out the drive list and quick folders once, when Browse
+    /// opens. They used to be recomputed (with disk probes) on every
+    /// frame while the window was up.
+    fn fill_browse_caches(&mut self) {
+        if self.browse_drives.is_empty() {
+            self.browse_drives = list_drives();
+        }
+        if self.browse_quick.is_empty() {
+            self.browse_quick = browse_quick_folders();
+        }
+    }
+
+    /// Ask a background thread to scan the current folder. Returns
+    /// immediately: the window shows "Opening folder..." and keeps
+    /// responding (Cancel included) while the scan runs, however slow
+    /// the folder or drive underneath it is. This replaces the old
+    /// synchronous read on the screen thread, which froze the app
+    /// while a folder was being listed.
     fn refresh_browse_listing(&mut self) {
+        self.fill_browse_caches();
         self.browse_folders.clear();
         self.browse_files.clear();
         self.browse_error.clear();
-        if self.browse_current.trim().is_empty() {
-            // "This PC" drives view.
-            self.browse_folders = list_drives();
+        self.browse_truncated = false;
+        self.browse_gen = self.browse_gen.wrapping_add(1);
+        let gen = self.browse_gen;
+        let current = self.browse_current.clone();
+        let kind = self.browse_kind;
+        let (tx, rx) = mpsc::channel();
+        self.browse_rx = Some(rx);
+        self.browse_loading = true;
+        std::thread::spawn(move || {
+            let msg = scan_browse_folder(current, kind, gen);
+            let _ = tx.send(msg);
+        });
+    }
+
+    /// Collect a finished background scan, if one has landed.
+    fn tick_browse(&mut self) {
+        let Some(rx) = self.browse_rx.as_ref() else {
             return;
-        }
-        let root = PathBuf::from(self.browse_current.trim());
-        if !root.is_dir() {
-            self.browse_error = format!(
-                "That folder does not exist or can't be opened: {}",
-                root.to_string_lossy()
-            );
-            return;
-        }
-        let q = self.browse_filter.trim().to_lowercase();
-        let entries = match std::fs::read_dir(&root) {
-            Ok(e) => e,
-            Err(err) => {
-                self.browse_error = format!("Couldn't open that folder: {}", err);
-                return;
-            }
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if path.is_dir() {
-                if q.is_empty() || name.to_lowercase().contains(&q) {
-                    self.browse_folders.push(path);
+        match rx.try_recv() {
+            Ok(msg) => {
+                self.browse_rx = None;
+                if msg.gen != self.browse_gen {
+                    return; // a newer scan is already on its way
                 }
-            } else if path.is_file()
-                && kind_matches(&path, self.browse_kind)
-                && (q.is_empty() || name.to_lowercase().contains(&q))
-            {
-                let (size, modified) = match std::fs::metadata(&path) {
-                    Ok(md) => (
-                        md.len(),
-                        md.modified().map(fmt_modified).unwrap_or_default(),
-                    ),
-                    Err(_) => (0, String::new()),
-                };
-                self.browse_files.push(FoundFile {
-                    folder: root.to_string_lossy().to_string(),
-                    path,
-                    name,
-                    size,
-                    modified,
-                });
+                self.browse_loading = false;
+                self.browse_folders = msg.folders;
+                self.browse_files = msg.files;
+                self.browse_error = msg.error;
+                self.browse_truncated = msg.truncated;
             }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.browse_rx = None;
+                self.browse_loading = false;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
-        let by_name = |a: &PathBuf, b: &PathBuf| {
-            a.file_name()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .cmp(&b.file_name().map(|s| s.to_string_lossy().to_lowercase()))
-        };
-        self.browse_folders.sort_by(by_name);
-        self.browse_files
-            .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     }
 
     fn browse_set_current(&mut self, target: String) {
@@ -8386,12 +8543,17 @@ impl eframe::App for App {
         self.tick_encoding(dt);
         self.tick_file_search();
         self.tick_splitter();
+        self.tick_browse();
         // Keep repainting while an encode runs, even if the
         // Encoding panel is closed/hidden: progress messages are
         // drained in tick_encoding above, but with no frame being
         // drawn they would sit unseen and the bar (and the queue
         // status) would look frozen until something else repainted.
-        if self.search_searching || self.sp_running || (self.current.is_some() && !self.paused) {
+        if self.search_searching
+            || self.sp_running
+            || self.browse_loading
+            || (self.current.is_some() && !self.paused)
+        {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
 
@@ -10134,8 +10296,24 @@ impl App {
         let mut open = self.browse_open;
         let current_before = self.browse_current.clone();
         let kind_before = self.browse_kind;
-        let folders_snapshot = self.browse_folders.clone();
-        let files_snapshot = self.browse_files.clone();
+        // The name filter is applied here, to the already-scanned
+        // listing, so typing in the filter box never touches the disk.
+        let name_q = self.browse_filter.trim().to_lowercase();
+        let mut folders_snapshot = self.browse_folders.clone();
+        let mut files_snapshot = self.browse_files.clone();
+        if !name_q.is_empty() {
+            folders_snapshot.retain(|p| {
+                p.file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_else(|| p.to_string_lossy().to_lowercase())
+                    .contains(&name_q)
+            });
+            files_snapshot.retain(|f| f.name.to_lowercase().contains(&name_q));
+        }
+        let loading_snapshot = self.browse_loading;
+        let truncated_snapshot = self.browse_truncated;
+        let drives_snapshot = self.browse_drives.clone();
+        let quick_snapshot = self.browse_quick.clone();
         let selected_snapshot = self.browse_selected.clone();
         let selected_folder_snapshot = self.browse_selected_folder.clone();
         let error_snapshot = self.browse_error.clone();
@@ -10167,7 +10345,6 @@ impl App {
         let mut address_go = false;
         let mut confirm_click = false;
         let mut cancel_click = false;
-        let mut filter_changed = false;
         let mut toggle_file: Option<String> = None;
         let mut select_folder: Option<String> = None;
         let mut double_folder: Option<String> = None;
@@ -10239,21 +10416,9 @@ impl App {
                 // quick folders + drives (click to jump there)
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Quick folders:").size(11.0).color(pal.muted));
-                    for name in [
-                        "Home", "Desktop", "Documents", "Downloads", "Pictures", "Videos",
-                        "Music",
-                    ] {
-                        let path = if name == "Home" {
-                            home_dir()
-                        } else {
-                            special_folder(name)
-                        };
-                        if !path.is_dir() {
-                            continue;
-                        }
-                        let target = path.to_string_lossy().to_string();
-                        if ui.button(name).clicked() {
-                            nav_target = Some(target);
+                    for (name, target) in &quick_snapshot {
+                        if ui.button(name.as_str()).clicked() {
+                            nav_target = Some(target.clone());
                         }
                     }
                 });
@@ -10262,7 +10427,7 @@ impl App {
                     if ui.button("This PC").clicked() {
                         nav_target = Some(String::new());
                     }
-                    for drive in list_drives() {
+                    for drive in &drives_snapshot {
                         let label = drive.to_string_lossy().to_string();
                         let target = label.clone();
                         if ui.button(label).clicked() {
@@ -10300,33 +10465,52 @@ impl App {
                 );
 
                 let is_drives_view = current_before.trim().is_empty();
+                // Status messages sit above the list so the list
+                // itself can use show_rows: only the rows on screen
+                // are drawn each frame, however many files the folder
+                // holds. (Drawing every row of a 10,000-file folder
+                // on every frame is its own kind of freeze.)
+                if !error_snapshot.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(&error_snapshot)
+                            .color(if pal.dark { Color32::from_rgb(0xe0, 0x77, 0x66) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) })
+                            .size(11.5),
+                    );
+                    ui.add_space(6.0);
+                }
+                if folders_snapshot.is_empty() && files_snapshot.is_empty() {
+                    if loading_snapshot {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("Opening folder...")
+                                    .size(11.5)
+                                    .color(pal.muted),
+                            );
+                        });
+                        ui.add_space(12.0);
+                    } else if error_snapshot.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "No folders or matching files in this folder. Click a quick folder or a drive above, or double-click a folder in the list.",
+                            )
+                            .size(11.5)
+                            .color(pal.muted),
+                        );
+                        ui.add_space(12.0);
+                    }
+                }
                 egui::ScrollArea::vertical()
                     .id_source("browse_list_scroll")
                     .max_height(225.0)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if !error_snapshot.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(&error_snapshot)
-                                    .color(if pal.dark { Color32::from_rgb(0xe0, 0x77, 0x66) } else { Color32::from_rgb(0xa6, 0x2a, 0x2a) })
-                                    .size(11.5),
-                            );
-                            ui.add_space(6.0);
-                        }
-                        if folders_snapshot.is_empty() && files_snapshot.is_empty() {
-                            if error_snapshot.is_empty() {
-                                ui.add_space(12.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "No folders or matching files in this folder. Click a quick folder or a drive above, or double-click a folder in the list.",
-                                    )
-                                    .size(11.5)
-                                    .color(pal.muted),
-                                );
-                            }
-                        }
-                        for folder in &folders_snapshot {
+                    .show_rows(ui, 26.0, folders_snapshot.len() + files_snapshot.len(), |ui, range| {
+                        for row in range {
+                            if row < folders_snapshot.len() {
+                                let folder = &folders_snapshot[row];
                             let key = folder.to_string_lossy().to_string();
                             let is_selected = key == selected_folder_snapshot;
                             let (rect, resp) =
@@ -10368,8 +10552,8 @@ impl App {
                             } else if resp.clicked() {
                                 select_folder = Some(key);
                             }
-                        }
-                        for file in &files_snapshot {
+                            } else {
+                                let file = &files_snapshot[row - folders_snapshot.len()];
                             let key = file.path.to_string_lossy().to_string();
                             let is_selected = selected_snapshot.contains(&key);
                             let (rect, resp) =
@@ -10445,6 +10629,7 @@ impl App {
                             } else if resp.clicked() {
                                 toggle_file = Some(key);
                             }
+                            }
                         }
                     });
 
@@ -10455,10 +10640,15 @@ impl App {
                 };
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} folder(s) and {} file(s) in {}",
+                        "{} folder(s) and {} file(s) in {}{}",
                         folders_snapshot.len(),
                         files_snapshot.len(),
-                        where_label
+                        where_label,
+                        if truncated_snapshot {
+                            " (very large folder — showing the first part; type in the filter below or open a subfolder)"
+                        } else {
+                            ""
+                        }
                     ))
                     .size(11.0)
                     .color(pal.muted),
@@ -10468,14 +10658,14 @@ impl App {
                 // filter + kind
                 ui.horizontal(|ui| {
                     ui.label("Filter in this folder:");
-                    let resp = ui.add(
+                    // Typing here only filters the already-scanned
+                    // listing (see the snapshots at the top) — no new
+                    // disk scan, so it can never stall the window.
+                    let _resp = ui.add(
                         egui::TextEdit::singleline(&mut self.browse_filter)
                             .desired_width(240.0)
                             .hint_text("Type part of a name (optional)"),
                     );
-                    if resp.changed() {
-                        filter_changed = true;
-                    }
                     egui::ComboBox::from_id_source("browse_kind")
                         .selected_text(SEARCH_KINDS[self.browse_kind])
                         .width(185.0)
@@ -10539,6 +10729,13 @@ impl App {
             });
 
         self.browse_open = open && !cancel_click;
+        if !self.browse_open {
+            // Abandon any scan still running for this window; its
+            // result would arrive for a folder nobody is looking at.
+            self.browse_rx = None;
+            self.browse_loading = false;
+            self.browse_gen = self.browse_gen.wrapping_add(1);
+        }
         if back_click {
             self.browse_back_click();
         } else if fwd_click {
@@ -10567,7 +10764,7 @@ impl App {
                 self.browse_error = format!("That folder does not exist: {}", typed);
             }
         }
-        if filter_changed || self.browse_kind != kind_before {
+        if self.browse_kind != kind_before {
             self.refresh_browse_listing();
         }
         if let Some(folder) = select_folder {

@@ -3,6 +3,15 @@
 A desktop media encoder for converting audio and video: queue files, pick a
 preset, set the output, and press start.
 
+## What's new in 0.7.1
+
+- **Browse no longer freezes the app**: folder listings now load in
+  the background (the window shows "Opening folder..." and Cancel
+  stays responsive), the drive list is read from Windows without
+  touching each drive, and typing in the Browse filter no longer
+  re-reads the folder. Very large folders open instantly with a
+  note in the window.
+
 ## What's new in 0.7.0
 
 - **Solid blue interface**: the deep navy-blue look is fully opaque
